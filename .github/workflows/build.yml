@@ -34,6 +34,19 @@ jobs:
             echo "::warning::与上游存在冲突，本次按当前分支代码构建"
           fi
 
+      - name: 解析上游版本号
+        id: ver
+        run: |
+          tag=$(git describe --tags --abbrev=0 upstream/main 2>/dev/null || echo "")
+          if [ -n "$tag" ]; then
+            echo "tag=${tag#v}" >> "$GITHUB_OUTPUT"
+            echo "使用上游版本号: ${tag#v}"
+          else
+            short=$(git rev-parse --short HEAD)
+            echo "tag=dev-${short}" >> "$GITHUB_OUTPUT"
+            echo "未找到上游 tag，使用 dev-${short}"
+          fi
+
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -47,6 +60,8 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
+          build-args: |
+            VERSION=${{ steps.ver.outputs.tag }}
           tags: ghcr.io/${{ github.repository }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
