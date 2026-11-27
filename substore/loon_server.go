@@ -219,12 +219,12 @@ func (s *LoonServer) handleBackend(w http.ResponseWriter, r *http.Request) {
 		Body:    string(bodyBytes),
 	}
 
-	// 处理跨域 Origin 标识
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		origin = scheme + "://" + r.Host
-	}
-	argument := "cors=" + url.QueryEscape(origin)
+	// Sub-Store 的 CORS 策略为惰性初始化且只计算一次（取首个带 Origin 的请求），
+	// 若按每次请求的 Origin 下发，则重启后仅第一个访问的客户端能通过，
+	// 其余入口一律 403 "CORS origin not allowed"（实测：重启后首请求 404、
+	// 换 Origin 立即 403）。本服务同时存在局域网与隧道等多个入口，
+	// 故统一按通配符下发策略；实际响应头仍由本层控制。
+	argument := "cors=*"
 
 	isReadMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
 	isDownloadOrFile := strings.HasPrefix(strippedPath, "/download/") ||
