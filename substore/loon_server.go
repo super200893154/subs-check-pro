@@ -219,12 +219,11 @@ func (s *LoonServer) handleBackend(w http.ResponseWriter, r *http.Request) {
 		Body:    string(bodyBytes),
 	}
 
-	// 处理跨域 Origin 标识
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		origin = scheme + "://" + r.Host
-	}
-	argument := "cors=" + url.QueryEscape(origin)
+	// Sub-Store 2.44.31 起把非 Node 环境的默认 CORS 白名单收紧为仅
+	// https://sub.xream.eu.org，导致局域网直连或自建前端的写请求被 403
+	// ("CORS origin not allowed")。本服务仅在内网或隧道后提供管理界面，
+	// 因此统一按通配符下发 CORS 策略。
+	argument := "cors=*"
 
 	isReadMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
 	isDownloadOrFile := strings.HasPrefix(strippedPath, "/download/") ||
