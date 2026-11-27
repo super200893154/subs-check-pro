@@ -1316,7 +1316,6 @@ func (e *LoonEngine) newWorkerRuntime() (*workerRuntime, error) {
 						for _, v := range httpResp.Header["Content-Type"] {
 							lowerV := strings.ToLower(v)
 							if strings.Contains(lowerV, "application/dns-message") ||
-								strings.Contains(lowerV, "application/octet-stream") ||
 								strings.Contains(lowerV, "application/x-protobuf") {
 								isBinary = true
 								break
