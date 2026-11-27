@@ -17,6 +17,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 合并上游最新代码
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/sinspired/subs-check-pro.git
+          git fetch --no-tags upstream main
+          echo "上游最新提交: $(git rev-parse --short upstream/main)"
+          if git merge --no-edit upstream/main; then
+            echo "✅ 已合并上游最新代码"
+          else
+            git merge --abort
+            echo "::warning::与上游存在冲突，本次按当前分支代码构建"
+          fi
 
       - uses: docker/setup-buildx-action@v3
 
