@@ -7,6 +7,9 @@ ARG DEBIAN_MIRROR=https://mirrors.tuna.tsinghua.edu.cn
 # 版本号，由 CI 传入（对应上游 release tag）
 ARG VERSION=dev
 
+# Commit 短哈希，由 CI 传入（与上游 goreleaser 的 -X main.CurrentCommit 对齐）
+ARG COMMIT=unknown
+
 # 安装 UPX
 RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     -exec sed -i \
@@ -29,7 +32,7 @@ COPY . .
 
 RUN CGO_CFLAGS="-Os -g0" CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
     go build -trimpath \
-    -ldflags="-s -w -X main.Version=${VERSION}" \
+    -ldflags="-s -w -X main.Version=${VERSION} -X main.CurrentCommit=${COMMIT}" \
     -o /app/subs-check-pro .
 
 # 执行 UPX 压缩

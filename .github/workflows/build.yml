@@ -34,7 +34,7 @@ jobs:
             echo "::warning::与上游存在冲突，本次按当前分支代码构建"
           fi
 
-      - name: 解析上游版本号
+      - name: 解析上游版本号与 commit 哈希
         id: ver
         run: |
           tag=$(git describe --tags --abbrev=0 upstream/main 2>/dev/null || echo "")
@@ -46,6 +46,15 @@ jobs:
             echo "tag=dev-${short}" >> "$GITHUB_OUTPUT"
             echo "未找到上游 tag，使用 dev-${short}"
           fi
+          # commit 哈希：合并成功取上游 main 当前 HEAD（与版本号对应同一份代码），
+          # 合并失败（冲突跳过）则取本分支 HEAD
+          if git merge-base --is-ancestor upstream/main HEAD 2>/dev/null; then
+            commit=$(git rev-parse --short upstream/main)
+          else
+            commit=$(git rev-parse --short HEAD)
+          fi
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "commit 哈希: ${commit}"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -62,6 +71,7 @@ jobs:
           push: true
           build-args: |
             VERSION=${{ steps.ver.outputs.tag }}
+            COMMIT=${{ steps.ver.outputs.commit }}
           tags: ghcr.io/${{ github.repository }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
