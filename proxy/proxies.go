@@ -935,16 +935,16 @@ func processSubscription(
 		// 保留级别与去重键则随批次传递，不写进节点 map。
 		node["sub_url"] = urlStr
 
-		// sub_tag 存订阅地址上的原始 fragment（可能含 #nospeed 这类控制段）：
-		// 展示时由 CleanSubTag 剥离，判定跳过测速时由 SkipSpeedSubTag 使用。
+		// sub_tag 只存展示用的干净来源（如 iKuuu）：它会随 all.yaml 进入下一轮，
+		// 也会被 Sub-Store 透传，控制段（#nospeed）一律不落任何输出文件。
 		//
 		// 本地结果源（all.yaml / history.yaml）的 fragment 只是 LastResult/History，
 		// 节点自身却带着上一轮的真实来源；这里优先沿用，否则最终结果会被
 		// LastResult 覆盖、无法按订阅区分来源。
-		subTag := tag
+		subTag := CleanSubTag(tag)
 		if wasSucced || wasHistory {
 			if prev, ok := node["sub_tag"]; ok && isRealSubTag(prev) {
-				subTag = strings.TrimSpace(prev.(string))
+				subTag = CleanSubTag(strings.TrimSpace(prev.(string)))
 			}
 		}
 		node["sub_tag"] = subTag
@@ -952,8 +952,8 @@ func processSubscription(
 		if !SkipSpeedTagEnabled() {
 			// 本轮没有配置任何跳过测速标记：清掉上一轮残留在节点上的判定，避免永久粘住
 			delete(node, SkipSpeedKey)
-		} else if SkipSpeedSubTag(subTag) {
-			// 命中标记（远程订阅看本轮 fragment，本地结果源看沿用的原始来源）：只测延迟
+		} else if SkipSpeedSubTag(tag) || SkipSpeedSubTag(subTag) {
+			// 命中标记（远程订阅看本轮 fragment；本地结果源靠去重合并补标记）：只测延迟
 			node[SkipSpeedKey] = true
 		}
 

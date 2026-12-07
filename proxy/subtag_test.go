@@ -125,9 +125,9 @@ func TestIdentifyLocalSubTypeKeepsControlSegment(t *testing.T) {
 func TestInheritSubTag(t *testing.T) {
 	// 占位来源 → 用真实来源补回
 	dst := map[string]any{"sub_tag": "LastResult"}
-	inheritSubTag(dst, map[string]any{"sub_tag": "iKuuu#nospeed"})
-	if dst["sub_tag"] != "iKuuu#nospeed" {
-		t.Fatalf("sub_tag = %v, want iKuuu#nospeed", dst["sub_tag"])
+	inheritSubTag(dst, map[string]any{"sub_tag": "iKuuu"})
+	if dst["sub_tag"] != "iKuuu" {
+		t.Fatalf("sub_tag = %v, want iKuuu", dst["sub_tag"])
 	}
 
 	// 已有真实来源 → 不被别的来源覆盖
@@ -155,10 +155,10 @@ func TestInheritSubTag(t *testing.T) {
 func TestMergeNodeMeta(t *testing.T) {
 	// 高优先级 LastResult 副本 + 低优先级带标记的真实订阅副本
 	last := map[string]any{"sub_tag": "LastResult"}
-	real := map[string]any{"sub_tag": "iKuuu#nospeed", SkipSpeedKey: true}
+	real := map[string]any{"sub_tag": "iKuuu", SkipSpeedKey: true}
 
 	mergeNodeMeta(last, real)
-	if last["sub_tag"] != "iKuuu#nospeed" {
+	if last["sub_tag"] != "iKuuu" {
 		t.Fatalf("sub_tag = %v, want 真实来源", last["sub_tag"])
 	}
 	if !IsSkipSpeed(last) {

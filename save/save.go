@@ -177,9 +177,30 @@ func (cs *ConfigSaver) generateAllYaml(proxies []map[string]any) ([]byte, error)
 
 	// 仅在执行本地保存，且 SubStore 运行时触发 SubStore 更新
 	if cs.methodName == "local" && config.GlobalConfig.SubStorePort != "" && substore.IsSubStoreRunning.Load() {
-		substore.SyncSubStore(yamlData)
+		// 喂给 Sub-Store 的副本要剔除 sub_tag 这类检测期字段：
+		// Sub-Store 会把它原样透传进 mihomo / base64，而它只在 all.yaml
+		// 的下一轮循环里有用，不该出现在客户端配置中。
+		if clean, cerr := yaml.Marshal(map[string]any{"proxies": stripInternalFields(proxies)}); cerr == nil {
+			substore.SyncSubStore(clean)
+		} else {
+			substore.SyncSubStore(yamlData)
+		}
 	}
 	return yamlData, nil
+}
+
+// stripInternalFields 复制一份节点列表并去掉只服务于下一轮检测的内部字段，
+// 用于同步给 Sub-Store 的副本（all.yaml 本身仍保留 sub_tag 以便还原来源）。
+func stripInternalFields(proxies []map[string]any) []map[string]any {
+	out := make([]map[string]any, len(proxies))
+	for i, p := range proxies {
+		c := maps.Clone(p)
+		delete(c, "sub_tag")
+		delete(c, "sub_url")
+		delete(c, "history_score")
+		out[i] = c
+	}
+	return out
 }
 
 func (cs *ConfigSaver) generateMihomo(proxies []map[string]any) ([]byte, error) {
