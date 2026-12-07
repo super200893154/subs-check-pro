@@ -120,3 +120,48 @@ func TestIdentifyLocalSubTypeKeepsControlSegment(t *testing.T) {
 		t.Fatalf("CleanSubTag = %q, want iKuuu", got)
 	}
 }
+
+// LastResult 只是本地结果占位，不能把真实订阅来源顶掉。
+func TestInheritSubTag(t *testing.T) {
+	// 占位来源 → 用真实来源补回
+	dst := map[string]any{"sub_tag": "LastResult"}
+	inheritSubTag(dst, map[string]any{"sub_tag": "iKuuu#nospeed"})
+	if dst["sub_tag"] != "iKuuu#nospeed" {
+		t.Fatalf("sub_tag = %v, want iKuuu#nospeed", dst["sub_tag"])
+	}
+
+	// 已有真实来源 → 不被别的来源覆盖
+	dst = map[string]any{"sub_tag": "秀云"}
+	inheritSubTag(dst, map[string]any{"sub_tag": "iKuuu"})
+	if dst["sub_tag"] != "秀云" {
+		t.Fatalf("sub_tag = %v, want 秀云", dst["sub_tag"])
+	}
+
+	// 空来源 → 用真实来源补回
+	dst = map[string]any{}
+	inheritSubTag(dst, map[string]any{"sub_tag": "ERMAOZI"})
+	if dst["sub_tag"] != "ERMAOZI" {
+		t.Fatalf("sub_tag = %v, want ERMAOZI", dst["sub_tag"])
+	}
+
+	// 双方都是占位 → 保持原样（无法回溯，交给下一轮）
+	dst = map[string]any{"sub_tag": "LastResult"}
+	inheritSubTag(dst, map[string]any{"sub_tag": "History"})
+	if dst["sub_tag"] != "LastResult" {
+		t.Fatalf("sub_tag = %v, want LastResult", dst["sub_tag"])
+	}
+}
+
+func TestMergeNodeMeta(t *testing.T) {
+	// 高优先级 LastResult 副本 + 低优先级带标记的真实订阅副本
+	last := map[string]any{"sub_tag": "LastResult"}
+	real := map[string]any{"sub_tag": "iKuuu#nospeed", SkipSpeedKey: true}
+
+	mergeNodeMeta(last, real)
+	if last["sub_tag"] != "iKuuu#nospeed" {
+		t.Fatalf("sub_tag = %v, want 真实来源", last["sub_tag"])
+	}
+	if !IsSkipSpeed(last) {
+		t.Fatal("跳过测速标记应随真实副本一起补回")
+	}
+}

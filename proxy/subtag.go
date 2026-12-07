@@ -132,3 +132,38 @@ func mergeSkipSpeedFlag(dst, src map[string]any) {
 	}
 	dst[SkipSpeedKey] = true
 }
+
+// isRealSubTag 报告某个 sub_tag 是否携带真实订阅来源；
+// LastResult/History 只是本地结果标记，空值同样视为无效。
+func isRealSubTag(v any) bool {
+	s, _ := v.(string)
+	switch strings.TrimSpace(s) {
+	case "", "LastResult", "History":
+		return false
+	}
+	return true
+}
+
+// inheritSubTag 去重合并时补回真实订阅来源：
+// dst 的来源只是 LastResult/History 或为空时，用 src 的真实来源覆盖。
+func inheritSubTag(dst, src map[string]any) {
+	if dst == nil || src == nil {
+		return
+	}
+	if isRealSubTag(dst["sub_tag"]) {
+		return
+	}
+	if isRealSubTag(src["sub_tag"]) {
+		dst["sub_tag"] = src["sub_tag"]
+	}
+}
+
+// mergeNodeMeta 合并同一物理节点的两份副本：跳过测速判定取并集，
+// 真实订阅来源优先保留（LastResult 这类占位来源会被原订阅覆盖）。
+func mergeNodeMeta(dst, src map[string]any) {
+	if dst == nil || src == nil {
+		return
+	}
+	mergeSkipSpeedFlag(dst, src)
+	inheritSubTag(dst, src)
+}

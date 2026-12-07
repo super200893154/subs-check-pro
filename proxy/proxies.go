@@ -448,9 +448,9 @@ func GetProxies(progressCallback func(stepName string, done, total, available in
 							proxy["history_score"] = oldScore
 						}
 					}
-					// 跳过测速标记取并集：同一物理节点只要在任一打过标记的订阅里出现过就不测速，
-					// 避免被另一份普通订阅的副本覆盖后又被测速筛选掉。
-					mergeSkipSpeedFlag(proxy, existing.Data)
+					// 合并元数据：跳过测速标记取并集；来源若是占位的 LastResult，
+					// 用低优先级副本携带的真实订阅来源补回。
+					mergeNodeMeta(proxy, existing.Data)
 					uniqueMap[key] = NodeEntry{
 						Data:  proxy,
 						Level: b.level,
@@ -462,9 +462,9 @@ func GetProxies(progressCallback func(stepName string, done, total, available in
 							existing.Data["history_score"] = newScore
 						}
 					}
-					mergeSkipSpeedFlag(existing.Data, proxy)
-				} else if SkipSpeedTagEnabled() {
-					mergeSkipSpeedFlag(existing.Data, proxy)
+					mergeNodeMeta(existing.Data, proxy)
+				} else {
+					mergeNodeMeta(existing.Data, proxy)
 				}
 			}
 		}
@@ -943,10 +943,8 @@ func processSubscription(
 		// LastResult 覆盖、无法按订阅区分来源。
 		subTag := tag
 		if wasSucced || wasHistory {
-			if prev, ok := node["sub_tag"].(string); ok {
-				if prev = strings.TrimSpace(prev); prev != "" {
-					subTag = prev
-				}
+			if prev, ok := node["sub_tag"]; ok && isRealSubTag(prev) {
+				subTag = strings.TrimSpace(prev.(string))
 			}
 		}
 		node["sub_tag"] = subTag
