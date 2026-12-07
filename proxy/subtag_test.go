@@ -99,3 +99,24 @@ func TestMergeSkipSpeedFlag(t *testing.T) {
 		t.Fatal("已标记的节点不应被普通副本覆盖掉标记")
 	}
 }
+
+// identifyLocalSubType 必须返回原始 fragment，否则控制段在判定前就被丢掉，
+// 订阅永远不会命中跳过测速（2026-12-07 实测踩过）。
+func TestIdentifyLocalSubTypeKeepsControlSegment(t *testing.T) {
+	restore := withSkipMarkers(t, "nospeed")
+	defer restore()
+
+	_, _, tag := identifyLocalSubType(
+		"http://192.168.2.1:8299/U0czKI0gc2hEG5pQlATQ/download/collection/iKuuu#iKuuu#nospeed",
+		"8199", "8299")
+
+	if tag != "iKuuu#nospeed" {
+		t.Fatalf("identifyLocalSubType tag = %q, want 原始 fragment", tag)
+	}
+	if !SkipSpeedSubTag(tag) {
+		t.Fatal("原始 fragment 应命中跳过测速标记")
+	}
+	if got := CleanSubTag(tag); got != "iKuuu" {
+		t.Fatalf("CleanSubTag = %q, want iKuuu", got)
+	}
+}

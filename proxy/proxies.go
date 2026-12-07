@@ -486,7 +486,8 @@ func GetProxies(progressCallback func(stepName string, done, total, available in
 		// 占用一个拉取名额；由 processSubscription 在拉取结束后负责释放
 		lim.fetch <- struct{}{}
 		isSucced, isHistory, tag := identifyLocalSubType(subURL, listenPort, subStorePort)
-		recordKnownSubTag(tag)
+		// 已知标签只记展示段：控制段（如 nospeed）不参与节点名尾部剥离
+		recordKnownSubTag(CleanSubTag(tag))
 		go func(u, t string, succ, hist bool) {
 			defer wg.Done()
 			hasValid := processSubscription(u, t, succ, hist, proxyChan, batchSize, lim)
@@ -995,14 +996,15 @@ func processSubscription(
 
 // identifyLocalSubType 识别本地订阅源类型
 //
-// 返回的 tag 已剔除 #nospeed 这类控制段，只留用于节点命名的展示段。
+// 返回的 tag 是订阅地址上的原始 fragment，可能带 #nospeed 这类控制段；
+// 调用方在需要展示（写节点名、记录已知标签）时再走 CleanSubTag 剥离。
 func identifyLocalSubType(subURL, listenPort, storePort string) (isLatest, isHistory bool, tag string) {
 	u, err := url.Parse(subURL)
 	if err != nil {
 		return false, false, ""
 	}
 
-	tag = CleanSubTag(u.Fragment)
+	tag = u.Fragment
 	port := u.Port()
 
 	// 必须是本地地址
