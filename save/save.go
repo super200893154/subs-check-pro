@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -300,7 +301,17 @@ func mergeMihomoTemplate(templateData []byte, proxies []map[string]any) ([]byte,
 		return nil, fmt.Errorf("解析 mihomo 覆写模板失败: %w", err)
 	}
 	templateData = nil //nolint:ineffassign
-	merged["proxies"] = proxies
+	// sub_tag 是检测期的内部来源标记（可能是 iKuuu#nospeed 这种原始 fragment），
+	// 只用于下一轮还原来源标签，不进客户端配置；浅拷贝避免污染 pc.results。
+	clean := make([]map[string]any, len(proxies))
+	for i, p := range proxies {
+		c := maps.Clone(p)
+		delete(c, "sub_tag")
+		delete(c, "sub_url")
+		delete(c, "history_score")
+		clean[i] = c
+	}
+	merged["proxies"] = clean
 	result, err := yaml.Marshal(merged)
 	merged = nil  //nolint:ineffassign
 	proxies = nil //nolint:ineffassign

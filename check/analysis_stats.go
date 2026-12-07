@@ -798,8 +798,10 @@ func (pc *ProxyChecker) CleanupMetadata() {
 			cleanProxy := make(map[string]any, len(result.Proxy))
 
 			// 2. 将除了需要清理的元数据之外的字段复制到新 Map
+			//    sub_tag 要刻意保留：它记着节点的真实订阅来源，
+			//    开启 use-last-result 后下一轮靠它还原来源标签，否则会全变成 LastResult。
 			for k, v := range result.Proxy {
-				if k == "sub_url" || k == "sub_tag" || k == "history_score" ||
+				if k == "sub_url" || k == "history_score" ||
 					k == proxyutils.SkipSpeedKey {
 					continue
 				}

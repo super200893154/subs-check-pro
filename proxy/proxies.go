@@ -934,19 +934,30 @@ func processSubscription(
 		// sub_url / sub_tag 是下游（统计、报告）会用到的节点属性，需要保留在节点上；
 		// 保留级别与去重键则随批次传递，不写进节点 map。
 		node["sub_url"] = urlStr
-		// #tag 里的控制段（如 nospeed）只用于行为控制，不写进节点名
-		node["sub_tag"] = CleanSubTag(tag)
 
-		switch {
-		case !SkipSpeedTagEnabled():
+		// sub_tag 存订阅地址上的原始 fragment（可能含 #nospeed 这类控制段）：
+		// 展示时由 CleanSubTag 剥离，判定跳过测速时由 SkipSpeedSubTag 使用。
+		//
+		// 本地结果源（all.yaml / history.yaml）的 fragment 只是 LastResult/History，
+		// 节点自身却带着上一轮的真实来源；这里优先沿用，否则最终结果会被
+		// LastResult 覆盖、无法按订阅区分来源。
+		subTag := tag
+		if wasSucced || wasHistory {
+			if prev, ok := node["sub_tag"].(string); ok {
+				if prev = strings.TrimSpace(prev); prev != "" {
+					subTag = prev
+				}
+			}
+		}
+		node["sub_tag"] = subTag
+
+		if !SkipSpeedTagEnabled() {
 			// 本轮没有配置任何跳过测速标记：清掉上一轮残留在节点上的判定，避免永久粘住
 			delete(node, SkipSpeedKey)
-		case !wasSucced && !wasHistory && SkipSpeedSubTag(tag):
-			// 本轮订阅地址显式声明了标记：该订阅下所有节点只测延迟
+		} else if SkipSpeedSubTag(subTag) {
+			// 命中标记（远程订阅看本轮 fragment，本地结果源看沿用的原始来源）：只测延迟
 			node[SkipSpeedKey] = true
 		}
-		// 本地 all.yaml / history.yaml 的 tag 只是来源标记（LastResult/History），
-		// 真实订阅已在上一轮丢失，只能沿用节点自身携带的判定。
 
 		if batch.nodes == nil {
 			c := min(batchSize, 256)
