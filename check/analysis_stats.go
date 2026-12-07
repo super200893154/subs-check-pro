@@ -799,7 +799,8 @@ func (pc *ProxyChecker) CleanupMetadata() {
 
 			// 2. 将除了需要清理的元数据之外的字段复制到新 Map
 			for k, v := range result.Proxy {
-				if k == "sub_url" || k == "sub_tag" || k == "history_score" {
+				if k == "sub_url" || k == "sub_tag" || k == "history_score" ||
+					k == proxyutils.SkipSpeedKey {
 					continue
 				}
 				cleanProxy[k] = v

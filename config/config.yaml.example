@@ -109,6 +109,16 @@ total-speed-limit: 0
 # 出口水管就那么大，运营商只能优先保障直播、影视和游戏之类的正常流量
 speed-test-url: ''
 
+# -----------按订阅跳过测速-----------
+# 订阅地址的 #tag 支持用 '#' 追加控制段，命中下面的标记后，该订阅下的节点
+# 只做测活（延迟）与媒体解锁检测，不下载测速，也不受 min-speed 门槛限制。
+# 例：sub-urls 里写
+#   - http://192.168.2.1:8299/xxx/download/collection/iKuuu#iKuuu#nospeed
+# 配合 speed-test-skip-tags: ['nospeed']，iKuuu 的节点就不会被测速；
+# 控制段只用于行为控制，不会出现在节点名里（节点名照旧只带 |iKuuu）。
+# 空列表 = 不启用；标记不区分大小写；恢复测速删掉订阅里的 #控制段即可。
+speed-test-skip-tags: []
+
 # 相似度阈值(Threshold)映射
 # 1.00 /32 (同 IP / 域名)
 # 0.75 /24 (同 C段 / 主域名)

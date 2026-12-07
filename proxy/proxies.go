@@ -448,6 +448,9 @@ func GetProxies(progressCallback func(stepName string, done, total, available in
 							proxy["history_score"] = oldScore
 						}
 					}
+					// 跳过测速标记取并集：同一物理节点只要在任一打过标记的订阅里出现过就不测速，
+					// 避免被另一份普通订阅的副本覆盖后又被测速筛选掉。
+					mergeSkipSpeedFlag(proxy, existing.Data)
 					uniqueMap[key] = NodeEntry{
 						Data:  proxy,
 						Level: b.level,
@@ -459,6 +462,9 @@ func GetProxies(progressCallback func(stepName string, done, total, available in
 							existing.Data["history_score"] = newScore
 						}
 					}
+					mergeSkipSpeedFlag(existing.Data, proxy)
+				} else if SkipSpeedTagEnabled() {
+					mergeSkipSpeedFlag(existing.Data, proxy)
 				}
 			}
 		}
@@ -927,7 +933,19 @@ func processSubscription(
 		// sub_url / sub_tag 是下游（统计、报告）会用到的节点属性，需要保留在节点上；
 		// 保留级别与去重键则随批次传递，不写进节点 map。
 		node["sub_url"] = urlStr
-		node["sub_tag"] = tag
+		// #tag 里的控制段（如 nospeed）只用于行为控制，不写进节点名
+		node["sub_tag"] = CleanSubTag(tag)
+
+		switch {
+		case !SkipSpeedTagEnabled():
+			// 本轮没有配置任何跳过测速标记：清掉上一轮残留在节点上的判定，避免永久粘住
+			delete(node, SkipSpeedKey)
+		case !wasSucced && !wasHistory && SkipSpeedSubTag(tag):
+			// 本轮订阅地址显式声明了标记：该订阅下所有节点只测延迟
+			node[SkipSpeedKey] = true
+		}
+		// 本地 all.yaml / history.yaml 的 tag 只是来源标记（LastResult/History），
+		// 真实订阅已在上一轮丢失，只能沿用节点自身携带的判定。
 
 		if batch.nodes == nil {
 			c := min(batchSize, 256)
@@ -976,13 +994,15 @@ func processSubscription(
 }
 
 // identifyLocalSubType 识别本地订阅源类型
+//
+// 返回的 tag 已剔除 #nospeed 这类控制段，只留用于节点命名的展示段。
 func identifyLocalSubType(subURL, listenPort, storePort string) (isLatest, isHistory bool, tag string) {
 	u, err := url.Parse(subURL)
 	if err != nil {
 		return false, false, ""
 	}
 
-	tag = u.Fragment
+	tag = CleanSubTag(u.Fragment)
 	port := u.Port()
 
 	// 必须是本地地址

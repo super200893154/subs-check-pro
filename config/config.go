@@ -66,8 +66,20 @@ type Config struct {
 	CronExpression string `yaml:"cron-expression"`
 	Timeout        int    `yaml:"timeout"`
 	// MaxLatency 测活 HTTP 请求最大允许响应耗时（毫秒），0 表示不限制。
-	MaxLatency           int     `yaml:"max-latency"`
-	SpeedTestURL         string  `yaml:"speed-test-url"`
+	MaxLatency   int    `yaml:"max-latency"`
+	SpeedTestURL string `yaml:"speed-test-url"`
+
+	// SpeedTestSkipTags 跳过测速的订阅标记列表，nil/空 = 不启用。
+	//
+	// 订阅地址的 #tag 支持用 '#' 追加控制段，例如：
+	//
+	//	http://host:8299/xxx/download/collection/iKuuu#iKuuu#nospeed
+	//
+	// 按 '#' 拆分后的任意一段与这里的标记相等（不区分大小写）时，
+	// 该订阅下的节点只做测活（延迟）与媒体解锁检测，不下载测速，
+	// 也不受 min-speed 门槛限制；控制段本身不会写进节点名。
+	SpeedTestSkipTags []string `yaml:"speed-test-skip-tags"`
+
 	DownloadTimeout      int     `yaml:"download-timeout"`
 	DownloadMB           int     `yaml:"download-mb"`
 	TotalSpeedLimit      int     `yaml:"total-speed-limit"`

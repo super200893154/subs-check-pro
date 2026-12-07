@@ -69,6 +69,7 @@ var (
 var (
 	reOldPiratePrefix = regexp.MustCompile(`^(?:🏴‍☠️?_\d+_?)+`)
 	reSegSpeedTag     = regexp.MustCompile(`^[\d.]+[KMG]?B/s$`)
+	reSegLatencyTag   = regexp.MustCompile(`^\d+(?:\.\d+)?ms$`)
 	reSegMediaTag     = regexp.MustCompile(`^(?:NF|D\+|GPT[⁺]?|CP[⁻]?|GM[⁺⁻]?[ˀ]?(?:-[A-Z]{2})?|X|YT[⁻]?(?:-[A-Z]{2}[⁻]?)?|TK[⁻]?(?:-[^|]+)?|\d+%)$`)
 	reSegISPTag       = regexp.MustCompile(`^\[[^\[\]]+\]$`)
 )
@@ -140,6 +141,10 @@ type ProxyJob struct {
 
 	Speed   int
 	Latency time.Duration // 原有测活 HTTP 请求响应耗时
+
+	// SkipSpeed 为 true 表示该节点所属订阅声明了跳过测速标记：
+	// 只做测活（延迟）与媒体解锁检测，不进入测速阶段，也不受 min-speed 限制。
+	SkipSpeed bool
 
 	NeedCF         bool
 	IsCfAccessible bool
@@ -276,6 +281,13 @@ func Check() ([]Result, []map[string]any, error) {
 	// 初始化测速和流媒体检测开关
 	speedON = config.GlobalConfig.SpeedTestURL != ""
 	mediaON = config.GlobalConfig.MediaCheck
+
+	// 刷新“跳过测速”的订阅标记（#tag 里追加的 nospeed 之类），必须在拉取订阅前生效
+	proxyutils.RefreshSkipSpeedMarkers()
+	if speedON && proxyutils.SkipSpeedTagEnabled() {
+		slog.Info("部分订阅跳过测速", "标记", config.GlobalConfig.SpeedTestSkipTags,
+			"说明", "命中标记的订阅只测延迟与媒体解锁，不下载测速")
+	}
 
 	// 标记订阅获取阶段开始
 	Fetching.Store(true)
@@ -849,7 +861,12 @@ func (pc *ProxyChecker) runAliveStage(ctx context.Context, db *maxminddb.Reader)
 				}
 
 				// 流转
-				if speedON {
+				// 该节点所属订阅声明了跳过测速：不进测速阶段，直接按可用流转到媒体检测。
+				if speedON && proxyutils.IsSkipSpeed(job.Result.Proxy) {
+					job.SkipSpeed = true
+				}
+
+				if speedON && !job.SkipSpeed {
 					select {
 					case pc.speedChan <- job:
 
@@ -858,8 +875,13 @@ func (pc *ProxyChecker) runAliveStage(ctx context.Context, db *maxminddb.Reader)
 						job.Close()
 					}
 				} else {
-					// 无测速时：通过 alive 即可视为“可用”，确保 Available 与最终可用数量一致
+					// 无测速时（全局关闭，或该订阅被标记跳过）：通过 alive 即可视为“可用”，
+					// 确保 Available 与最终可用数量一致；开启测速时仍记为一次测速完成，
+					// 否则进度条与统计的分母会漏掉这批节点。
 					if job.speedMarked.CompareAndSwap(false, true) {
+						if speedON {
+							pc.pt.CountSpeed(true)
+						}
 						pc.incrementAvailable()
 					}
 					select {
@@ -1028,7 +1050,7 @@ func (pc *ProxyChecker) runMediaStageAndCollect(db *maxminddb.Reader, ctx contex
 					mediaCheck(job, db, ctx)
 				}
 
-				pc.updateProxyName(&job.Result, job.Client, job.Speed, db, job.CfLoc, job.CfIP, ctx)
+				pc.updateProxyName(&job.Result, job.Client, job.Speed, job.Latency, job.SkipSpeed, db, job.CfLoc, job.CfIP, ctx)
 
 				// 记录节点下载速度
 				job.Result.Speed = job.Speed
@@ -1321,6 +1343,7 @@ func stripTrailingGeneratedTags(name string, currentSubTag string, knownTags map
 			seg == "History" ||
 			(currentSubTag != "" && seg == currentSubTag) ||
 			reSegSpeedTag.MatchString(seg) ||
+			reSegLatencyTag.MatchString(seg) ||
 			reSegMediaTag.MatchString(seg) ||
 			reSegISPTag.MatchString(seg)
 		if !isGenerated && knownTags != nil {
@@ -1335,9 +1358,12 @@ func stripTrailingGeneratedTags(name string, currentSubTag string, knownTags map
 }
 
 // updateProxyName 更新代理名称
-func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, speed int, db *maxminddb.Reader, cfLoc string, cfIP string, jctx context.Context) {
+func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, speed int, latency time.Duration, skipSpeed bool, db *maxminddb.Reader, cfLoc string, cfIP string, jctx context.Context) {
 	originName, _ := res.Proxy["name"].(string)
 	subTag, _ := res.Proxy["sub_tag"].(string)
+	// #tag 里的控制段（如 nospeed）只用于行为控制，不进入节点名；
+	// 正常路径上 proxy 层已经清理过，这里兜底处理历史文件里残留的旧值。
+	subTag = proxyutils.CleanSubTag(subTag)
 
 	// 以节点IP查询位置重命名（如果开启）
 	if config.GlobalConfig.RenameNode {
@@ -1403,8 +1429,11 @@ func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, sp
 		}
 
 		tags = append(tags, speedStr)
+	} else if skipSpeed && latency > 0 {
+		// 该订阅被标记跳过测速：没有带宽数据，改用实测延迟标注，
+		// 既能让客户端一眼看到延迟，也和 |xxMB/s 的带宽标签区分开。
+		tags = append(tags, strconv.FormatInt(latency.Milliseconds(), 10)+"ms")
 	}
-
 	// 平台标签（按用户配置顺序）
 	for _, plat := range config.GlobalConfig.Platforms {
 		switch plat {
