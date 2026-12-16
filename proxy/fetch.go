@@ -1,3 +1,4 @@
+// proxy\fetch.go
 package proxies
 
 import (
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/convert"
@@ -88,6 +90,23 @@ func currentMaxSubscriptionBytes() int64 {
 // Key: proxyAddr (string), Value: *http.Client
 var clientMapCache sync.Map
 
+var (
+	// githubTokenWarned 每轮检测只打印一次 GitHub Token 失效警告，避免刷屏；
+	// 在 ClearCache() 中重置，保证下一轮检测仍会提醒用户修改。
+	githubTokenWarned atomic.Bool
+	// githubTokenDisabled 当非细粒度 Token 被实锤失效后，本轮跳过注入，避免重复触发假 404
+	githubTokenDisabled atomic.Bool
+)
+
+// isFineGrainedGitHubToken 判断是否为细粒度 PAT（github_pat_ 前缀）。
+// 细粒度 Token 可能仅授权了部分私有仓库，不能因单个公开仓库 404 而全局停用。
+func isFineGrainedGitHubToken(token string) bool {
+	t := strings.TrimSpace(token)
+	t = strings.TrimPrefix(t, "Bearer ")
+	t = strings.TrimPrefix(t, "token ")
+	return strings.HasPrefix(strings.TrimSpace(t), "github_pat_")
+}
+
 // failClass 描述一次失败「值不值得再试」。
 //
 // 原实现只区分 404/410（fatal）与其它，其余一律整轮重试：
@@ -112,7 +131,7 @@ const (
 type fetchFailure struct {
 	err        error
 	class      failClass
-	fatal      bool // 404/410/文件过大：不再尝试其它策略与重试（日期占位符链接除外），沿用原语义
+	fatal      bool // 404/410/文件过大：不再尝试其它策略与重试（日期占位符链接除外）
 	hostLevel  bool // 连接层失败（DNS/拒绝连接/拨号或 TLS 握手超时），计入熔断
 	proxyLevel bool // 连接的是上游代理本身失败：熔断记在代理上，而不是目标主机上
 	definitive bool // 结论确定（DNS 域名不存在），熔断阈值为 1
@@ -568,6 +587,17 @@ func getClient(proxyAddr string) *http.Client {
 	return actual.(*http.Client)
 }
 
+func handleTransportErr(err error, breakerKey, proxyBreakerKey string) *fetchFailure {
+	f := classifyTransportError(err)
+	switch {
+	case f.proxyLevel && proxyBreakerKey != "":
+		subHostBreaker.fail(proxyBreakerKey, err, false)
+	case f.hostLevel:
+		subHostBreaker.fail(breakerKey, err, f.definitive)
+	}
+	return f
+}
+
 // fetchOnce 执行单次 HTTP 请求 (使用连接池)。成功返回 (body, nil)，失败返回 (nil, 失败描述)。
 func fetchOnce(target string, useProxy bool, timeoutSec int, ua string) ([]byte, *fetchFailure) {
 	// 1. 确定 Client Key
@@ -635,8 +665,10 @@ func fetchOnce(target string, useProxy bool, timeoutSec int, ua string) ([]byte,
 		} else {
 			req.Header.Set("Accept", "*/*")
 		}
-		// GitHub 域名：使用 Token 提升速率限制 (未认证 60次/h → 认证 5000次/h)
-		utils.InjectGitHubToken(req, config.GlobalConfig.GithubToken)
+		if !githubTokenDisabled.Load() {
+			// GitHub 域名：使用 Token 提升速率限制 (未认证 60次/h → 认证 5000次/h)
+			utils.InjectGitHubToken(req, config.GlobalConfig.GithubToken)
+		}
 	}
 
 	// 4.2 处理本地请求特殊 Header
@@ -651,16 +683,8 @@ func fetchOnce(target string, useProxy bool, timeoutSec int, ua string) ([]byte,
 	// 5. 执行请求
 	resp, err := client.Do(req)
 	if err != nil {
-		f := classifyTransportError(err)
-		switch {
-		case f.proxyLevel && proxyBreakerKey != "":
-			subHostBreaker.fail(proxyBreakerKey, err, false)
-		case f.hostLevel:
-			subHostBreaker.fail(breakerKey, err, f.definitive)
-		}
-		return nil, f
+		return nil, handleTransportErr(err, breakerKey, proxyBreakerKey)
 	}
-	defer resp.Body.Close()
 
 	// 收到 HTTP 响应即证明目标主机/上游代理连接成功。
 	// host breaker 只统计连接层失败，因此此处立即清除旧的连接失败记录。
@@ -668,6 +692,45 @@ func fetchOnce(target string, useProxy bool, timeoutSec int, ua string) ([]byte,
 	if proxyBreakerKey != "" {
 		subHostBreaker.ok(proxyBreakerKey)
 	}
+
+	// 5.1 识别 GitHub Token 失效/无权限导致的假 404（或 api.github.com 的 401）：
+	// raw.githubusercontent.com 携带无效/过期 Token 时，即使是公开仓库也会直接返回 404。
+	// 若携带了 Authorization 且返回 404/401，剥离 Token 匿名复检一次：
+	//   - 若匿名请求成功：实锤为 Token 错误导致的假 404/401，打印警告提醒用户修改 github-token，并直接返回正确内容；
+	//   - 若匿名请求依然 404：说明资源确实不存在，交由下方正常返回 404 走快速短路。
+	if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized) &&
+		isGitHubRequest(req.URL) &&
+		req.Header.Get("Authorization") != "" {
+		origStatus := resp.StatusCode
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 128*1024))
+		resp.Body.Close()
+
+		retryReq := req.Clone(ctx)
+		retryReq.Header.Del("Authorization")
+
+		retryResp, retryErr := client.Do(retryReq)
+		if retryErr != nil {
+			return nil, handleTransportErr(retryErr, breakerKey, proxyBreakerKey)
+		}
+		resp = retryResp
+
+		if resp.StatusCode < 400 {
+			if isFineGrainedGitHubToken(config.GlobalConfig.GithubToken) {
+				// 细粒度 Token：不全局停用，保留给其它已授权的私有仓库使用
+				if githubTokenWarned.CompareAndSwap(false, true) {
+					slog.Warn("细粒度 GitHub Token 对部分仓库无权限，已匿名回退", "提示", "私有仓库不受影响")
+				}
+			} else {
+				// 经典/其它全局 Token：已实锤失效，本轮停用避免后续链接重复踩坑
+				githubTokenDisabled.Store(true)
+				if githubTokenWarned.CompareAndSwap(false, true) {
+					slog.Warn("GitHub Token 失效，本轮已停用", "建议", "修改或清空github-token")
+				}
+			}
+			slog.Debug("GitHub Token 请求失败，已匿名重试成功", "URL", target, "原状态码", origStatus)
+		}
+	}
+	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
 		// 读取128KB，超过的放弃连接复用

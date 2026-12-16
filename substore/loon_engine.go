@@ -98,10 +98,12 @@ type activeReqState struct {
 	runCtx             context.Context
 	stopped            atomic.Bool
 	doneCh             chan<- loonResult
+	sourceTag          string
 	globalNoCache      bool
 	noCacheURLs        map[string]struct{}
 	extraUASet         map[string]struct{}
 	maskedCacheEntries map[string]map[string]json.RawMessage
+	selfCacheWrites    atomic.Uint64
 	timersMu           sync.Mutex
 	goTimers           map[string]*time.Timer
 	yamlComments       yaml.CommentMap
@@ -156,16 +158,16 @@ var (
 	jsPoolMu   sync.Mutex
 	jsPoolIdle []*jsWorkerSlot
 
-	rePatchAppStart        = regexp.MustCompile(`([A-Za-z0-9_$]+\.start)\s*=\s*\(\s*\)\s*=>\s*\{\s*([A-Za-z0-9_$]+)\(\$request\)\s*\}`)
-	rePatchYAMLWrap        = regexp.MustCompile(`(\{\s*safeLoad\s*:\s*[A-Za-z0-9_$]+\s*,\s*load\s*:\s*[A-Za-z0-9_$]+\s*,\s*safeDump\s*:\s*[A-Za-z0-9_$]+\s*,\s*dump\s*:\s*[A-Za-z0-9_$]+\s*,\s*parse\s*:\s*[A-Za-z0-9_$]+\s*,\s*stringify\s*:\s*[A-Za-z0-9_$]+\s*\})`)
-	rePatchJSON5           = regexp.MustCompile(`(\{\s*parse\s*:\s*[A-Za-z0-9_$]+\s*,\s*stringify\s*:\s*[A-Za-z0-9_$]+\s*\})(\s*,\s*[A-Za-z0-9_$]+\s*=\s*[A-Za-z0-9_$]+\s*,\s*[A-Za-z0-9_$]+\s*=\s*[A-Za-z0-9_$]+\s*;\s*return\s+[A-Za-z0-9_$]+)`)
-	rePatchStore           = regexp.MustCompile(`=\s*new\s+([A-Za-z0-9_$]+)\(\s*["']sub-store["']\s*\)`)
-	rePatchRCache          = regexp.MustCompile(`this\._cleanup\(\)\s*;?\s*\}`)
-	rePatchShortID         = regexp.MustCompile(`if\s*\(\s*typeof ([A-Za-z0-9_$]+)\s*!==?\s*["']string["']\s*\|\|\s*!([A-Za-z0-9_$]+)\.includes\(\s*["']short-id["']\s*\)\s*\)\s*return ([A-Za-z0-9_$]+)\s*;`)
-	rePatchShortIDHelper   = regexp.MustCompile(`function\s+([A-Za-z0-9_$]+)\s*\(\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*return\s+typeof\s+([A-Za-z0-9_$]+)\s*===?\s*["']string["']\s*&&\s*([A-Za-z0-9_$]+)\.includes\(\s*["']short-id["']\s*\)\s*;?\s*\}`)
-	rePatchClashPre        = regexp.MustCompile(`\{\s*name\s*:\s*["']Clash Pre-processor["']`)
-	rePatchClashPreVarName = regexp.MustCompile(`["']Clash Pre-processor["'][^;{}]*;\s*return\s*(\{\s*name\s*:\s*[A-Za-z0-9_$]+\s*,)`)
-	rePatchClashPreReturn  = regexp.MustCompile(`return\s*(\{\s*name(?:\s*:\s*[A-Za-z0-9_$]+)?\s*,)`)
+	rePatchAppStart       = regexp.MustCompile(`([A-Za-z0-9_$]+\.start)\s*=\s*(?:\(\s*\)\s*=>|function\s*\(\s*\))\s*\{\s*([A-Za-z0-9_$]+)\(\s*\$request\s*\)\s*;?\s*\}`)
+	rePatchYAMLWrap       = regexp.MustCompile(`(\{\s*safeLoad\s*:\s*[A-Za-z0-9_$]+\s*,\s*load\s*:\s*[A-Za-z0-9_$]+\s*,\s*safeDump\s*:\s*[A-Za-z0-9_$]+\s*,\s*dump\s*:\s*[A-Za-z0-9_$]+\s*,\s*parse\s*:\s*[A-Za-z0-9_$]+\s*,\s*stringify\s*:\s*[A-Za-z0-9_$]+\s*\})`)
+	rePatchJSON5          = regexp.MustCompile(`(\{\s*parse\s*:\s*[A-Za-z0-9_$]+\s*,\s*stringify\s*:\s*[A-Za-z0-9_$]+\s*\})(\s*,\s*[A-Za-z0-9_$]+\s*=\s*[A-Za-z0-9_$]+\s*,\s*[A-Za-z0-9_$]+\s*=\s*[A-Za-z0-9_$]+\s*;\s*return\s+[A-Za-z0-9_$]+)`)
+	rePatchStore          = regexp.MustCompile(`=\s*new\s+([A-Za-z0-9_$]+)\(\s*["']sub-store["']\s*\)`)
+	rePatchRCache         = regexp.MustCompile(`this\._cleanup\(\)\s*;?\s*\}`)
+	rePatchDLCache        = regexp.MustCompile(`!\s*[A-Za-z0-9_$]+\s*&&\s*([A-Za-z0-9_$]+)\.has\(\s*([A-Za-z0-9_$]+)\s*\)`)
+	rePatchShortID        = regexp.MustCompile(`if\s*\(\s*typeof ([A-Za-z0-9_$]+)\s*!==?\s*["']string["']\s*\|\|\s*!([A-Za-z0-9_$]+)\.includes\(\s*["']short-id["']\s*\)\s*\)\s*return ([A-Za-z0-9_$]+)\s*;`)
+	rePatchShortIDHelper  = regexp.MustCompile(`function\s+([A-Za-z0-9_$]+)\s*\(\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*return\s+typeof\s+([A-Za-z0-9_$]+)\s*===?\s*["']string["']\s*&&\s*([A-Za-z0-9_$]+)\.includes\(\s*["']short-id["']\s*\)\s*;?\s*\}`)
+	rePatchClashPre       = regexp.MustCompile(`\{\s*name\s*:\s*["']Clash Pre-processor["']`)
+	rePatchClashReturnObj = regexp.MustCompile(`^return\s*(\{\s*name(?:\s*:\s*[A-Za-z0-9_$]+)?\s*,)`)
 )
 
 type patchStatus struct {
@@ -190,11 +192,26 @@ func patchSubStoreScript(src string) (string, bool, patchStatus) {
 	st.store = patched != prev
 
 	prev = patched
-	patched = rePatchRCache.ReplaceAllString(patched, `this._cleanup();(globalThis.__substore_rcaches=globalThis.__substore_rcaches||[]).push(this)}`)
+	patched = rePatchRCache.ReplaceAllString(patched, `this._cleanup();globalThis.__register_rcache&&globalThis.__register_rcache(this)}`)
 	st.rCache = patched != prev
 
+	// 通过 !<flag> && <map>.has(<id>) 且紧随 <map>.get(<id>) 的语义结构精确定位 download.js 的 tasks Map，
+	// 避免受 esbuild 非 ASCII 转义或盲替首个 "=new Map" 的误伤。
 	prev = patched
-	patched = strings.Replace(patched, `=new Map`, `=globalThis.__substore_dlCache=new Map`, 1)
+	if locs := rePatchDLCache.FindAllStringSubmatchIndex(patched, -1); len(locs) > 0 {
+		for _, loc := range locs {
+			tasksVar := patched[loc[2]:loc[3]]
+			idVar := patched[loc[4]:loc[5]]
+			tail := patched[loc[1]:min(len(patched), loc[1]+160)]
+			getRe := regexp.MustCompile(regexp.QuoteMeta(tasksVar) + `\s*\.get\(\s*` + regexp.QuoteMeta(idVar) + `\s*\)`)
+			if getRe.MatchString(tail) {
+				patched = patched[:loc[0]] +
+					"((globalThis.__substore_dlCache=" + tasksVar + ")," + patched[loc[0]:loc[1]] + ")" +
+					patched[loc[1]:]
+				break
+			}
+		}
+	}
 	st.dlCache = patched != prev
 
 	prev = patched
@@ -211,13 +228,8 @@ func patchSubStoreScript(src string) (string, bool, patchStatus) {
 	clashOpenIdx := -1
 	if loc := rePatchClashPre.FindStringIndex(patched); loc != nil {
 		clashOpenIdx = loc[0]
-	} else if loc := rePatchClashPreVarName.FindStringSubmatchIndex(patched); len(loc) >= 4 {
-		clashOpenIdx = loc[2]
 	} else if idx := strings.Index(patched, "Clash Pre-processor"); idx != -1 {
-		windowEnd := min(len(patched), idx+2000)
-		if loc := rePatchClashPreReturn.FindStringSubmatchIndex(patched[idx:windowEnd]); len(loc) >= 4 {
-			clashOpenIdx = idx + loc[2]
-		}
+		clashOpenIdx = findClashPreReturnBrace(patched, idx+len("Clash Pre-processor"))
 	}
 	if clashOpenIdx >= 0 {
 		if closeIdx := findMatchingBrace(patched, clashOpenIdx); closeIdx > clashOpenIdx {
@@ -231,6 +243,56 @@ func patchSubStoreScript(src string) (string, bool, patchStatus) {
 	st.json5 = patched != prev
 
 	return patched, st.isApp, st
+}
+
+// findClashPreReturnBrace 从 "Clash Pre-processor" 字面量后方按括号平衡查找同层级的 return { name... }，
+// 避免硬编码字节窗口或被内嵌函数中的花括号/分号干扰。
+func findClashPreReturnBrace(s string, start int) int {
+	if start < len(s) && (s[start] == '"' || s[start] == '\'') {
+		start++
+	}
+	depth := 0
+	inStr := byte(0)
+	escaped := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inStr != 0 {
+			if c == '\\' {
+				escaped = true
+			} else if c == inStr {
+				inStr = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			inStr = c
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth < 0 {
+				return -1
+			}
+		case 'r':
+			if depth == 0 && strings.HasPrefix(s[i:], "return") {
+				if i > 0 {
+					prev := s[i-1]
+					if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '$' {
+						continue
+					}
+				}
+				if loc := rePatchClashReturnObj.FindStringSubmatchIndex(s[i:min(len(s), i+80)]); len(loc) >= 4 {
+					return i + loc[2]
+				}
+			}
+		}
+	}
+	return -1
 }
 
 func findMatchingBrace(s string, start int) int {
@@ -457,23 +519,28 @@ func NewLoonEngine(scriptSrc []byte, scriptTag string, store *LoonKVStore, logge
 
 	srcStr := string(scriptSrc)
 	patchedSrc, isSubStoreApp, pStatus := patchSubStoreScript(srcStr)
-	if isSubStoreApp && os.Getenv("SUBSTORE_NET_DEBUG") == "1" {
-		logger.Info("Sub-Store 补丁命中状态",
-			"app", pStatus.isApp,
-			"store", pStatus.store,
-			"rCache", pStatus.rCache,
-			"dlCache", pStatus.dlCache,
-			"yaml", pStatus.yamlWrap,
-			"shortID", pStatus.shortID,
-			"clashPre", pStatus.clashPre,
-			"json5", pStatus.json5,
-		)
-		if !pStatus.clashPre {
-			if idx := strings.Index(patchedSrc, "Clash Pre-processor"); idx != -1 {
-				start := max(0, idx-80)
-				end := min(len(patchedSrc), idx+140)
-				logger.Info("ClashPre上下文", "snippet", patchedSrc[start:end])
-			}
+	if isSubStoreApp {
+		if !pStatus.store || !pStatus.rCache || !pStatus.dlCache || !pStatus.yamlWrap || !pStatus.clashPre {
+			logger.Warn("Sub-Store 部分关键补丁未命中，缓存或性能加速可能降级",
+				"store", pStatus.store,
+				"rCache", pStatus.rCache,
+				"dlCache", pStatus.dlCache,
+				"yaml", pStatus.yamlWrap,
+				"shortID", pStatus.shortID,
+				"clashPre", pStatus.clashPre,
+				"json5", pStatus.json5,
+			)
+		} else if os.Getenv("SUBSTORE_NET_DEBUG") == "1" {
+			logger.Info("Sub-Store 补丁命中状态",
+				"app", pStatus.isApp,
+				"store", pStatus.store,
+				"rCache", pStatus.rCache,
+				"dlCache", pStatus.dlCache,
+				"yaml", pStatus.yamlWrap,
+				"shortID", pStatus.shortID,
+				"clashPre", pStatus.clashPre,
+				"json5", pStatus.json5,
+			)
 		}
 	}
 
@@ -932,6 +999,10 @@ func (e *LoonEngine) newWorkerRuntime() (*workerRuntime, error) {
 					if removed {
 						if b, mErr := json.Marshal(cacheMap); mErr == nil {
 							str = string(b)
+							cleaned := str
+							if e.store.Write(&cleaned, key) {
+								st.selfCacheWrites.Add(1)
+							}
 						}
 					}
 				}
@@ -968,7 +1039,13 @@ func (e *LoonEngine) newWorkerRuntime() (*workerRuntime, error) {
 			}
 			valPtr = &str
 		}
-		return ctx.NewBool(e.store.Write(valPtr, key))
+		ok := e.store.Write(valPtr, key)
+		if ok && key != "sub-store" {
+			if st := wr.state; st != nil {
+				st.selfCacheWrites.Add(1)
+			}
+		}
+		return ctx.NewBool(ok)
 	}))
 
 	globals.Set("__notify_post", ctx.NewFunction(func(ctx *quickjs.Context, this *quickjs.Value, args []*quickjs.Value) *quickjs.Value {
@@ -976,51 +1053,58 @@ func (e *LoonEngine) newWorkerRuntime() (*workerRuntime, error) {
 			title := args[0].String()
 			subtitle := args[1].String()
 			content := args[2].String()
-			e.logger.Info("🔔 [通知] "+title, "subtitle", subtitle, "content", content)
 
-			pushConfig := config.GlobalConfig.SubStorePushService
+			tagPrefix := ""
+			if st := wr.state; st != nil && st.sourceTag != "" {
+				tagPrefix = "[" + st.sourceTag + "] "
+			}
+
+			e.logger.Info(tagPrefix+"[通知] "+title, "subtitle", subtitle, "content", content)
+
+			pushConfig := strings.TrimSpace(config.GlobalConfig.SubStorePushService)
 			if pushConfig != "" {
-				go func(cfg, t, st, c string) {
+				go func(cfg, t, st, c, prefix string) {
 					pushMsg := c
 					if st != "" {
-						pushMsg = st + "  \n" + c
+						pushMsg = st + "\n" + c
 					}
 
-					if strings.Contains(cfg, "[推送内容]") {
-						finalURL := strings.Replace(cfg, "[推送标题]", url.PathEscape(t), 1)
-						finalURL = strings.Replace(finalURL, "[推送内容]", url.PathEscape(pushMsg), 1)
-						pushCtx, pushCancel := context.WithTimeout(context.Background(), 15*time.Second)
-						defer pushCancel()
-						pushReq, err := http.NewRequestWithContext(pushCtx, http.MethodGet, finalURL, nil)
-						if err == nil {
-							var resp *http.Response
-							if resp, err = e.httpClient.Do(pushReq); err == nil {
-								_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-								resp.Body.Close()
+					// 1. 自定义占位符 HTTP GET 模式
+					if strings.Contains(cfg, "[推送内容]") || strings.Contains(cfg, "[推送标题]") {
+						finalURL := renderPushTemplateURL(cfg, t, pushMsg)
+						if method, err := utils.DoHTTPGetWithFallback(finalURL, e.httpClient); err != nil {
+							e.logger.Warn(prefix+"[通知] "+"HTTP 推送失败", "err", err)
+						} else {
+							e.logger.Info(prefix+"[通知] "+"HTTP 推送成功", "method", method)
+						}
+						return
+					}
+
+					// 2. Apprise 模式："apprise" 复用全局 RecipientURL；否则拆分自定义渠道（如 ntfy://topic）
+					var recipients []string
+					if strings.EqualFold(cfg, "apprise") {
+						recipients = config.GlobalConfig.RecipientURL
+					} else {
+						for item := range strings.SplitSeq(cfg, ",") {
+							if s := strings.TrimSpace(item); s != "" {
+								recipients = append(recipients, s)
 							}
 						}
-						if err != nil {
-							e.logger.Warn("Sub-Store HTTP 推送失败", "err", err)
-						}
+					}
+					if len(recipients) == 0 {
 						return
 					}
 
-					var targetURLs string
-					if strings.ToLower(strings.TrimSpace(cfg)) == "apprise" {
-						targetURLs = strings.Join(config.GlobalConfig.RecipientURL, ",")
-					} else {
-						targetURLs = cfg
+					// 统一使用 text 格式，避免节点名中未闭合的 _ / * / | / [] 破坏下游解析
+					results := utils.SendNotifyTo(utils.NotifySubStore, recipients, t, pushMsg, "text")
+					for _, res := range results {
+						if res.OK {
+							e.logger.Info(prefix+"[通知] "+"Apprise 推送成功", "target", res.Name, "method", res.Method, "content", c)
+						} else {
+							e.logger.Warn(prefix+"[通知] "+"Apprise 推送失败", "target", res.Name, "err", res.Error)
+						}
 					}
-					if targetURLs == "" {
-						return
-					}
-					req := utils.NotifyRequest{URLs: targetURLs, Body: pushMsg, Title: t, Format: "markdown"}
-					if err := utils.Notify(req, ""); err != nil {
-						e.logger.Warn("Sub-Store Apprise 推送失败", "err", err)
-					} else {
-						e.logger.Debug("Sub-Store Apprise 推送成功")
-					}
-				}(pushConfig, title, subtitle, content)
+				}(pushConfig, title, subtitle, content, tagPrefix)
 			}
 		}
 		return ctx.Undefined()
@@ -1031,6 +1115,9 @@ func (e *LoonEngine) newWorkerRuntime() (*workerRuntime, error) {
 			return ctx.Undefined()
 		}
 		level, msg := args[0].String(), args[1].String()
+		if strings.TrimSpace(msg) == "" {
+			return ctx.Undefined()
+		}
 		if u, ua, ok := extractCachedLogURLUA(msg); ok {
 			if e.store != nil {
 				e.store.RecordURLUA(u, ua)
@@ -1295,8 +1382,14 @@ func (e *LoonEngine) newWorkerRuntime() (*workerRuntime, error) {
 					if len(snippet) > 200 {
 						snippet = snippet[:200] + "..."
 					}
-					slog.Debug("API 请求被拒绝", "status", httpResp.StatusCode, "response", snippet)
-					e.logger.Error("API 请求被拒绝", "method", httpReq.Method, "url", opts.URL, "status", httpResp.StatusCode, "response", snippet)
+					if isDnsReq {
+						if e.netDebug {
+							e.logger.Debug("DNS 请求返回异常状态（将尝试回退）", "method", httpReq.Method, "url", opts.URL, "status", httpResp.StatusCode, "response", snippet)
+						}
+					} else {
+						slog.Debug("API 请求被拒绝", "status", httpResp.StatusCode, "response", snippet)
+						e.logger.Error("API 请求被拒绝", "method", httpReq.Method, "url", opts.URL, "status", httpResp.StatusCode, "response", snippet)
+					}
 				}
 
 				res.Response = &ResponseObject{
@@ -1607,10 +1700,11 @@ func (e *LoonEngine) runTaskInWorker(
 			extraUASet[ua] = struct{}{}
 		}
 	}
+	bodyHasNoCache := false
 	if trimmedBody := strings.TrimSpace(req.Body); strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
 		var bodyObj any
 		if json.Unmarshal([]byte(trimmedBody), &bodyObj) == nil {
-			collectNoCacheFromAny(bodyObj, noCacheURLs, extraUASet)
+			bodyHasNoCache = collectNoCacheFromAny(bodyObj, noCacheURLs, extraUASet)
 		}
 	}
 	if e.store != nil {
@@ -1624,6 +1718,7 @@ func (e *LoonEngine) runTaskInWorker(
 	st := &activeReqState{
 		runCtx:             runCtx,
 		doneCh:             doneCh,
+		sourceTag:          extractSubStoreSourceTag(req.URL),
 		globalNoCache:      globalNoCache,
 		noCacheURLs:        noCacheURLs,
 		extraUASet:         extraUASet,
@@ -1693,9 +1788,9 @@ func (e *LoonEngine) runTaskInWorker(
 		cacheVer = e.store.CacheVersion()
 	}
 	reloadMain := e.isSubStoreApp && (configVer != wr.lastConfigVer)
-	reloadRes := e.isSubStoreApp && (globalNoCache || wr.dirtyResources ||
-		(len(noCacheURLs) > 0 && (cacheVer != wr.lastCacheVer || configVer != wr.lastConfigVer)))
-	clearDlCache := e.isSubStoreApp && (globalNoCache || len(noCacheURLs) > 0)
+	reloadRes := e.isSubStoreApp && (globalNoCache || bodyHasNoCache || wr.dirtyResources ||
+		cacheVer != wr.lastCacheVer || (len(noCacheURLs) > 0 && configVer != wr.lastConfigVer))
+	clearDlCache := e.isSubStoreApp
 
 	reqVal := wr.ctx.String(string(bReq))
 	argVal := wr.ctx.String(argument)
@@ -1740,9 +1835,18 @@ func (e *LoonEngine) runTaskInWorker(
 	}
 	resVal.Free()
 
-	// 记录本次同步后的状态，保证下一次请求对 globalNoCache 的屏蔽还原
+	// 记录本次同步后的状态：若仅本 Worker 自身写入过缓存且未全局遮蔽，直接同步到 afterCacheVer 避免下次自我触发全量重载
 	wr.lastConfigVer = configVer
-	wr.lastCacheVer = cacheVer
+	if e.store != nil {
+		afterCacheVer := e.store.CacheVersion()
+		if !globalNoCache && afterCacheVer == cacheVer+st.selfCacheWrites.Load() {
+			wr.lastCacheVer = afterCacheVer
+		} else {
+			wr.lastCacheVer = cacheVer
+		}
+	} else {
+		wr.lastCacheVer = cacheVer
+	}
 	if globalNoCache {
 		wr.dirtyResources = true
 	} else if reloadRes {
@@ -1811,8 +1915,9 @@ func extractScriptDefaultUAs(src string) []string {
 
 func isResourceCacheKey(key string) bool {
 	return key == "sub-store-cached-resource" ||
+		key == "sub-store-cached-headers-resource" ||
 		key == "sub-store-cached-script-resource" ||
-		(strings.HasPrefix(key, "sub-store-cached-") && !strings.Contains(key, "custom-imm"))
+		(strings.HasPrefix(key, "sub-store-cached-") && !strings.Contains(key, "custom-"))
 }
 
 func hasNoCacheQueryParam(rawURL string) (global bool, paramURL string) {
@@ -1839,19 +1944,79 @@ func hasNoCacheQueryParam(rawURL string) (global bool, paramURL string) {
 }
 
 func extractCachedLogURLUA(msg string) (string, string, bool) {
-	idx := strings.Index(msg, "使用缓存:")
-	if idx < 0 {
-		return "", "", false
+	if idx := strings.Index(msg, "使用缓存:"); idx >= 0 {
+		rest := strings.TrimSpace(msg[idx+len("使用缓存:"):])
+		splitAt := -1
+		if jsonIdx := strings.Index(rest, ", {"); jsonIdx > 0 {
+			splitAt = jsonIdx
+		} else {
+			splitAt = strings.LastIndex(rest, ",")
+		}
+		if splitAt <= 0 {
+			return "", "", false
+		}
+		u := strings.TrimSpace(rest[:splitAt])
+		ua := strings.TrimSpace(rest[splitAt+1:])
+		if u == "" || ua == "" {
+			return "", "", false
+		}
+		return u, ua, true
 	}
-	rest := strings.TrimSpace(msg[idx+len("使用缓存:"):])
-	comma := strings.LastIndex(rest, ",")
-	if comma <= 0 {
-		return "", "", false
+
+	if strings.HasPrefix(msg, "Downloading...") {
+		var ua, u string
+		for line := range strings.SplitSeq(msg, "\n") {
+			line = strings.TrimSpace(line)
+			if v, ok := strings.CutPrefix(line, "User-Agent:"); ok {
+				ua = strings.TrimSpace(v)
+			} else if v, ok := strings.CutPrefix(line, "URL:"); ok {
+				u = strings.TrimSpace(v)
+			} else if strings.HasPrefix(line, "{") && ua == "" {
+				ua = line
+			}
+		}
+		if u != "" && ua != "" {
+			return u, ua, true
+		}
 	}
-	u := strings.TrimSpace(rest[:comma])
-	ua := strings.TrimSpace(rest[comma+1:])
-	if u == "" || ua == "" {
-		return "", "", false
+	return "", "", false
+}
+
+func extractSubStoreSourceTag(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
 	}
-	return u, ua, true
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i, seg := range parts {
+		switch seg {
+		case "download", "sub", "collection", "file", "artifact", "preview":
+			if i+1 < len(parts) {
+				last := parts[len(parts)-1]
+				if decoded, err := url.PathUnescape(last); err == nil && decoded != "" {
+					return decoded
+				}
+				return last
+			}
+		}
+	}
+	if u.Path != "" && u.Path != "/" {
+		if decoded, err := url.PathUnescape(u.Path); err == nil && decoded != "" {
+			return decoded
+		}
+		return u.Path
+	}
+	return ""
+}
+
+func renderPushTemplateURL(tpl, title, msg string) string {
+	base, query, hasQuery := strings.Cut(tpl, "?")
+	base = strings.ReplaceAll(base, "[推送标题]", url.PathEscape(title))
+	base = strings.ReplaceAll(base, "[推送内容]", url.PathEscape(msg))
+	if !hasQuery {
+		return base
+	}
+	query = strings.ReplaceAll(query, "[推送标题]", url.QueryEscape(title))
+	query = strings.ReplaceAll(query, "[推送内容]", url.QueryEscape(msg))
+	return base + "?" + query
 }
