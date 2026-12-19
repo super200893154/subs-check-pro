@@ -23,10 +23,17 @@ import (
 const defaultIPv6ProbeTimeout = 5 * time.Second
 
 // defaultIPv6ProbeTargets 是开启探测但未给出目标列表时使用的通用 IPv6 目标。
+// 不选 ipv6.google.com：其 AAAA 在国内公共 DNS 上会被污染成 Teredo 保留地址
+// 2001::1；dns.google 的 AAAA（2001:4860:4860::8888/8844）在同等 DNS 下解析正常。
 var defaultIPv6ProbeTargets = []string{
-	"https://ipv6.google.com/",
+	"https://dns.google/",
 	"https://ipv6.icanhazip.com/",
 }
+
+// teredoPrefix 是 Teredo 隧道前缀（2001:0000::/32）。国内 DNS 污染常把被墙域名
+// 的 AAAA 伪造成 2001::1；这类保留/隧道地址不是真实公网 IPv6 出口，必须排除，
+// 否则探测目标会变成一个永远不可达的错误地址，导致所有节点都被判 IPv6 不可用。
+var teredoPrefix = netip.MustParsePrefix("2001::/32")
 
 // ipv6ProbeTarget 是单个探测目标：RawURL 保留原始域名用于 URL、Host 与 SNI；
 // Addr 是容器侧解析出的 AAAA，实际经节点连接时强制使用这个 IPv6 字面量。
@@ -88,26 +95,34 @@ func prepareIPv6ProbeTargets(ctx context.Context, input []string) ([]ipv6ProbeTa
 	return targets, nil
 }
 
-// resolveIPv6Target 解析主机的 IPv6 地址：字面量直接校验；域名查 AAAA 取首个全局单播地址。
+// isUsablePublicIPv6 过滤掉不属于正常公网 IPv6 端点的地址：非 IPv6、非全局单播、
+// 私网/环回/链路本地，以及 Teredo 隧道前缀（DNS 污染伪造的 2001::1 即属此类）。
+func isUsablePublicIPv6(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.Is6() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+		return false
+	}
+	return !teredoPrefix.Contains(ip)
+}
+
+// resolveIPv6Target 解析主机的 IPv6 地址：字面量直接校验；域名查 AAAA 取首个可用公网地址。
 func resolveIPv6Target(ctx context.Context, host string) (netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if !ip.Is6() {
-			return netip.Addr{}, fmt.Errorf("地址 %s 不是 IPv6", host)
+		if !isUsablePublicIPv6(ip) {
+			return netip.Addr{}, fmt.Errorf("地址 %s 不是可用的公网 IPv6（保留/隧道地址不可用）", host)
 		}
-		return ip, nil
+		return ip.Unmap(), nil
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip6", host)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("解析 %s 的 AAAA 失败: %w", host, err)
 	}
 	for _, ip := range ips {
-		ip = ip.Unmap()
-		if ip.Is6() && ip.IsGlobalUnicast() {
-			return ip, nil
+		if isUsablePublicIPv6(ip) {
+			return ip.Unmap(), nil
 		}
 	}
-	return netip.Addr{}, fmt.Errorf("%s 没有可用的 IPv6 AAAA 记录", host)
+	return netip.Addr{}, fmt.Errorf("%s 没有可用的公网 IPv6 AAAA 记录（已忽略保留/隧道地址，可能是 DNS 污染，请更换探测目标）", host)
 }
 
 // newIPv6DialMetadata 根据 Transport 传入的 addr（主机名:端口）构造强制 IPv6 字面量

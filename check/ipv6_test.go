@@ -65,6 +65,7 @@ func TestIPv6PrepareRejectsInvalidTargets(t *testing.T) {
 		"https://1.1.1.1/",
 		"://bad-url",
 		"https://[2606:4700:4700::1111]:notaport/",
+		"https://[2001::1]/", // Teredo/DNS 污染伪造地址
 	}
 	for _, raw := range cases {
 		if _, err := prepareIPv6ProbeTargets(context.Background(), []string{raw}); err == nil {
