@@ -42,6 +42,24 @@ media-concurrent: 100
 # 是否启用IPv6，默认禁用
 ipv6: false
 
+# -----------IPv6 出口探测（节点能力标签 V6✓）-----------
+# 开启后，每个通过测活/测速的节点都会用「强制 IPv6 字面量」的方式访问下面
+# 全部目标（保留原始域名做 Host/SNI/证书校验，只是经节点连接的目标地址强制为
+# 容器侧解析出的 AAAA）。全部目标都收到 HTTP 状态码 <500 才在节点名末尾追加
+# V6✓，任一个失败则本轮不带该标签。V6✓ 可给 honk 等客户端做分组过滤：
+#   proxy6 { filter: name(keyword: 'V6✓') }
+#   routing { ipversion(6) -> proxy6 }
+# 与上面的 ipv6（只控制 mihomo 是否允许解析/使用 AAAA）相互独立，默认关闭。
+# 注意：目标站本身返回 403/质询页也算 IPv6 传输可达；标签不代表业务层可用。
+ipv6-check: false
+# 每个目标的请求超时（秒），<=0 时默认 5 秒
+ipv6-check-timeout: 5
+# 目标 URL 列表（每项都必须通过）。主机名在 SCP 容器侧解析 AAAA，要求目标
+# 有 IPv6 记录；留空则使用内置通用目标 ipv6.google.com、ipv6.icanhazip.com。
+ipv6-check-targets:
+  - https://ipv6.google.com/
+  - https://ipv6.icanhazip.com/
+
 # 节点检测自定义 DNS 配置
 # 留空表示使用默认系统解析
 nameserver:

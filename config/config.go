@@ -56,6 +56,17 @@ type Config struct {
 	SpeedConcurrent int    `yaml:"speed-concurrent"`
 	MediaConcurrent int    `yaml:"media-concurrent"`
 	EnableIPv6      bool   `yaml:"ipv6"`
+
+	// IPv6Check 开启后，经每个通过测活/测速的节点强制以 IPv6 字面量访问
+	// IPv6CheckTargets 中的全部目标；全部目标返回 HTTP <500 才在节点名末尾
+	// 追加 V6✓ 标签。与 ipv6（是否允许解析 AAAA）相互独立，默认关闭。
+	IPv6Check bool `yaml:"ipv6-check"`
+	// IPv6CheckTimeout 每个 IPv6 探测目标的超时时间（秒），<=0 时默认 5 秒。
+	IPv6CheckTimeout int `yaml:"ipv6-check-timeout"`
+	// IPv6CheckTargets 是 IPv6 探测目标 URL 列表；主机名由 SCP 容器侧解析 AAAA，
+	// 全部目标都通过才算 IPv6 出口可用。留空时使用内置的通用目标。
+	IPv6CheckTargets []string `yaml:"ipv6-check-targets"`
+
 	// 节点检测自定义 DNS 配置
 	NameServer            []string `yaml:"nameserver"`
 	ProxyServerNameserver []string `yaml:"proxy-server-nameserver"`

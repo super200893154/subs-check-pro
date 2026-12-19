@@ -74,6 +74,7 @@ var (
 	reSegMediaTag        = regexp.MustCompile(`^(?:NF|D\+|GPT[⁺]?(?:-[A-Z]{2})?|CP[⁻]?|GM[⁺⁻]?(?:\?|ˀ)?(?:-[A-Z]{2})?|X|YT(?:-[A-Z]{2})?(?:[⁻ˣ])?|TK[⁻]?(?:-[^|]+)?|CL(?:ˀ)?(?:-[A-Z]{2})?|MU|SP(?:-[A-Z]{2})?)$`)
 	reSegIPRiskTag       = regexp.MustCompile(`^(?:100|[1-9]?\d)%$`)
 	reSegISPTag          = regexp.MustCompile(`^\[[^\[\]]+\]$`)
+	reSegIPv6Tag         = regexp.MustCompile(`^V6✓$`)
 	reCountryTagCFRegion = regexp.MustCompile(`-([A-Z]{2})⁰`)
 )
 
@@ -125,6 +126,7 @@ type Result struct {
 	ISPTag                    string
 	IPDiagnostics             proxyutils.ProxyCountryDiagnostics `json:"-"`
 	Speed                     int
+	IPv6OK                    bool // 经节点强制 IPv6 访问全部探测目标均收到 HTTP <500 响应
 }
 
 // ProxyChecker 处理代理检测的主要结构体
@@ -152,6 +154,13 @@ type ProxyChecker struct {
 	historyChan chan map[string]any
 	HistoryPool []map[string]any
 	historyWg   sync.WaitGroup
+
+	// IPv6 出口探测：目标在每轮检测开始时解析一次；计数器用于轮末摘要。
+	ipv6Targets      []ipv6ProbeTarget
+	ipv6Timeout      time.Duration
+	ipv6Checked      atomic.Int64
+	ipv6Passed       atomic.Int64
+	ipv6TargetPassed []int64
 }
 
 // ProxyJob 在测活-测速-流媒体检测任务间传输信息
@@ -431,6 +440,10 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, []map[string]an
 
 	slog.Info("开始检测节点")
 
+	// IPv6 出口探测：在启动流水线前解析并固定本轮全部目标（一轮只解析一次）。
+	// 目标解析失败时本轮不探测、不产出 V6✓ 标签，绝不以未知状态打正向标签。
+	pc.initIPv6Probe()
+
 	// 记录开始检测时间
 	CheckStartTime = time.Now()
 
@@ -613,6 +626,19 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, []map[string]an
 		if text, intervened := utils.NetGuard.Summary(); intervened {
 			slog.Info(text)
 		}
+	}
+
+	if len(pc.ipv6Targets) > 0 {
+		args := []any{
+			"通过节点", pc.ipv6Passed.Load(),
+			"已检节点", pc.ipv6Checked.Load(),
+			"目标数", len(pc.ipv6Targets),
+			"超时", pc.ipv6Timeout.String(),
+		}
+		for i, target := range pc.ipv6Targets {
+			args = append(args, target.RawURL, atomic.LoadInt64(&pc.ipv6TargetPassed[i]))
+		}
+		slog.Info("IPv6 出口探测完成", args...)
 	}
 
 	// 关闭历史节点收集并按分数排序
@@ -1080,6 +1106,22 @@ func (pc *ProxyChecker) runMediaStageAndCollect(db *maxminddb.Reader, ctx contex
 					// ctx 可能因手动停止或达到数量限制而取消；已进入最终结果队列的节点仍须完成媒体检测。
 					// 各平台请求由 mediaClient.Timeout 控制，不会无限等待。
 					mediaCheck(job, db, mediaCtx)
+				}
+
+				// IPv6 出口探测：只对已通过测活/测速、即将写入结果的节点做；
+				// 与媒体开关无关，结果只决定是否追加 V6✓ 标签，不影响可用性/速度/打分。
+				if len(pc.ipv6Targets) > 0 {
+					ok, passed := pc.probeIPv6Node(job)
+					job.Result.IPv6OK = ok
+					pc.ipv6Checked.Add(1)
+					if ok {
+						pc.ipv6Passed.Add(1)
+					}
+					for i, p := range passed {
+						if p {
+							atomic.AddInt64(&pc.ipv6TargetPassed[i], 1)
+						}
+					}
 				}
 
 				pc.updateProxyName(&job.Result, job.Client, job.Speed, job.Latency, job.SkipSpeed, db, job.CfLoc, job.CfIP, ctx)
@@ -1783,7 +1825,8 @@ func stripTrailingGeneratedTags(name string, currentSubTag string, knownTags map
 			reSegLatencyTag.MatchString(seg) ||
 			reSegMediaTag.MatchString(seg) ||
 			reSegIPRiskTag.MatchString(seg) ||
-			reSegISPTag.MatchString(seg)
+			reSegISPTag.MatchString(seg) ||
+			reSegIPv6Tag.MatchString(seg)
 		if !isGenerated && knownTags != nil {
 			_, isGenerated = knownTags[seg]
 		}
@@ -2076,6 +2119,12 @@ func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, sp
 		}
 	}
 
+	// IPv6 出口实测标签放在最末尾（运营商标签之后），不改动既有标签相对顺序，
+	// 避免破坏依赖相邻布局的正则（如 速度|风险% 紧邻的组过滤规则）。
+	if res.IPv6OK {
+		tags = append(tags, "V6✓")
+	}
+
 	// 将所有标记添加到名称中
 	if len(tags) > 0 {
 		name += "|" + strings.Join(tags, "|")
@@ -2123,29 +2172,9 @@ func CreateClient(mapping map[string]any) (client *ProxyClient) {
 
 	// 初始化全局控制 Context
 	pc.ctx, pc.cancel = context.WithCancel(context.Background())
-	// 捕获 ctx 用于闭包，防止 pc 指针后续变化（防御性，避免某次测试出现的nil指针错误）
-	clientCtx := pc.ctx
-
-	networkLimitDefault := true
 
 	baseTransport := &http.Transport{
 		DialContext: func(reqCtx context.Context, network, addr string) (net.Conn, error) {
-			// 基于请求的 ctx 创建合并 ctx
-			mergedCtx, mergedCancel := context.WithCancel(reqCtx)
-
-			// 使用 context.AfterFunc 监听全局 clientCtx
-			// 当 clientCtx (ProxyClient) 被关闭时，立即调用 mergedCancel
-			stop := context.AfterFunc(clientCtx, func() {
-				mergedCancel()
-			})
-
-			// 资源清理
-			// 无论拨号成功还是失败，函数返回时：
-			// 1. mergedCancel(): 释放 mergedCtx 资源
-			// 2. stop(): 注销监听器（cancel 幂等，顺序无实际影响）
-			defer mergedCancel()
-			defer stop()
-
 			host, portStr, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
@@ -2154,31 +2183,10 @@ func CreateClient(mapping map[string]any) (client *ProxyClient) {
 			if port, err := strconv.ParseUint(portStr, 10, 16); err == nil {
 				u16Port = uint16(port)
 			}
-
-			// 使用合并后的 ctx 进行拨号
-			rawConn, err := pc.mProxy.DialContext(mergedCtx, &constant.Metadata{
+			return pc.dialDestination(reqCtx, &constant.Metadata{
 				Host:    host,
 				DstPort: u16Port,
 			})
-			if err != nil {
-				return nil, err
-			}
-
-			cc := &countingConn{
-				Conn:         rawConn,
-				readCounter:  &pc.BytesRead,
-				writeCounter: &pc.BytesWritten,
-				networkLimit: networkLimitDefault,
-			}
-			cc.onClose = func() { pc.conns.Delete(cc) }
-			pc.conns.Store(cc, struct{}{})
-
-			// 拨号期间客户端已被关闭：立即回收，避免 Close 之后才建立成功的连接泄漏
-			if clientCtx.Err() != nil {
-				_ = cc.Close()
-				return nil, clientCtx.Err()
-			}
-			return cc, nil
 		},
 		ForceAttemptHTTP2:   true, // 强制尝试 HTTP/2 协议
 		DisableKeepAlives:   false,
@@ -2200,6 +2208,46 @@ func CreateClient(mapping map[string]any) (client *ProxyClient) {
 	}
 
 	return pc
+}
+
+// dialDestination 通过节点建立到目标的连接，并沿用客户端级取消与流量统计。
+// 普通请求的 metadata 以 Host（域名）表示目标；IPv6 探测则传空 Host 与 DstIP，
+// 让节点收到 AtypIPv6 目标地址并强制经 IPv6 出口连接。
+func (pc *ProxyClient) dialDestination(reqCtx context.Context, metadata *constant.Metadata) (net.Conn, error) {
+	// 基于请求的 ctx 创建合并 ctx
+	mergedCtx, mergedCancel := context.WithCancel(reqCtx)
+
+	// 监听客户端级 ctx：ProxyClient.Close() 取消时立即取消拨号
+	stop := context.AfterFunc(pc.ctx, func() {
+		mergedCancel()
+	})
+
+	// 无论拨号成功还是失败，函数返回时：
+	// 1. mergedCancel(): 释放 mergedCtx 资源
+	// 2. stop(): 注销监听器（cancel 幂等，顺序无实际影响）
+	defer mergedCancel()
+	defer stop()
+
+	rawConn, err := pc.mProxy.DialContext(mergedCtx, metadata)
+	if err != nil {
+		return nil, err
+	}
+
+	cc := &countingConn{
+		Conn:         rawConn,
+		readCounter:  &pc.BytesRead,
+		writeCounter: &pc.BytesWritten,
+		networkLimit: true,
+	}
+	cc.onClose = func() { pc.conns.Delete(cc) }
+	pc.conns.Store(cc, struct{}{})
+
+	// 拨号期间客户端已被关闭：立即回收，避免 Close 之后才建立成功的连接泄漏
+	if pc.ctx.Err() != nil {
+		_ = cc.Close()
+		return nil, pc.ctx.Err()
+	}
+	return cc, nil
 }
 
 // Close 关闭客户端，释放所有资源
