@@ -18,6 +18,7 @@ import (
 
 	"github.com/sinspired/subs-check-pro/v3/check"
 	"github.com/sinspired/subs-check-pro/v3/config"
+	proxyutils "github.com/sinspired/subs-check-pro/v3/proxy"
 	"github.com/sinspired/subs-check-pro/v3/save/method"
 	"github.com/sinspired/subs-check-pro/v3/substore"
 	"github.com/sinspired/subs-check-pro/v3/utils"
@@ -198,6 +199,7 @@ func stripInternalFields(proxies []map[string]any) []map[string]any {
 		delete(c, "sub_tag")
 		delete(c, "sub_url")
 		delete(c, "history_score")
+		delete(c, proxyutils.KeepTagsKey)
 		out[i] = c
 	}
 	return out

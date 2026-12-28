@@ -950,6 +950,16 @@ func processSubscription(
 		}
 		node["sub_tag"] = subTag
 
+		// 机场原名里的标注（倍率 2x / 0.5x 等）在解析时就记录到节点上：
+		// 开启 use-last-result 后 all.yaml 副本会以更高优先级覆盖同一物理节点，
+		// 只有让标注随节点保存并在去重合并时取并集，才不会被旧名字盖掉。
+		if NameKeepEnabled() {
+			NodeKeepTags(node)
+		} else {
+			// 开关关闭后清掉上一轮残留的字段，避免旧标注继续出现在名字里。
+			delete(node, KeepTagsKey)
+		}
+
 		if !SkipSpeedTagEnabled() {
 			// 本轮没有配置任何跳过测速标记：清掉上一轮残留在节点上的判定，避免永久粘住
 			delete(node, SkipSpeedKey)

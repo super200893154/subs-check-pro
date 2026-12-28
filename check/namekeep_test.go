@@ -149,3 +149,34 @@ func TestNameKeepTagDisabled(t *testing.T) {
 		t.Fatalf("未启用时应保持原样: %q", name)
 	}
 }
+
+// TestNameKeepTagSurvivesStaleName 覆盖 use-last-result 的真实场景：
+// all.yaml 里的同节点副本名字已被重命名（不含倍率），且它以更高优先级覆盖了
+// 原订阅副本，此时仍要靠节点上记录的标注把倍率带回最终名字。
+func TestNameKeepTagSurvivesStaleName(t *testing.T) {
+	withNameKeepConfig(t, &config.Config{
+		RenameNode:        true,
+		MediaCheckTimeout: 1,
+		NameKeepRegex:     []string{`(?i)\d+(?:\.\d+)?x`},
+	})
+
+	pc := &ProxyChecker{knownSubTags: map[string]struct{}{}}
+	res := &Result{
+		Proxy: map[string]any{
+			"name":                 "🇺🇸US²_1|850ms|0%|GM|YT|HXY|[原生|机房]",
+			"sub_tag":              "HXY",
+			proxyutils.KeepTagsKey: []any{"2x"},
+		},
+		Country:        "美国",
+		CountryCodeTag: "US",
+	}
+	pc.updateProxyName(res, &ProxyClient{}, 0, 0, false, nil, "", "", context.Background())
+
+	name, _ := res.Proxy["name"].(string)
+	if !strings.HasSuffix(name, "|2x") || strings.Count(name, "2x") != 1 {
+		t.Fatalf("旧名字覆盖后仍应保留倍率标注: %q", name)
+	}
+	if got := proxyutils.NodeKeepTags(res.Proxy); len(got) != 1 || got[0] != "2x" {
+		t.Fatalf("节点字段应保留标注以便写入 all.yaml: %v", got)
+	}
+}

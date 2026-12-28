@@ -146,3 +146,55 @@ func TestSplitNameSegmentsKeepsBracketTag(t *testing.T) {
 		t.Fatalf("SplitNameSegments = %v, want %v", got, want)
 	}
 }
+
+func TestNodeKeepTagsFieldSurvivesStaleName(t *testing.T) {
+	restore := withNameKeepRegex(t, `(?i)\d+(?:\.\d+)?x`)
+	defer restore()
+
+	// 模拟 use-last-result：名字是上一轮重命名后的结果（已无标注），
+	// 标注只记录在节点字段里（all.yaml 读回时是 []any）。
+	proxy := map[string]any{
+		"name":      "🇺🇸US²_1|850ms|0%|GM|YT|HXY|[原生|机房]",
+		KeepTagsKey: []any{"2x"},
+	}
+	if got := NodeKeepTags(proxy); !reflect.DeepEqual(got, []string{"2x"}) {
+		t.Fatalf("NodeKeepTags = %v, want [2x]", got)
+	}
+	if v, ok := proxy[KeepTagsKey].([]string); !ok || len(v) != 1 || v[0] != "2x" {
+		t.Fatalf("字段应规范化为 []string: %#v", proxy[KeepTagsKey])
+	}
+
+	// 名字里也有标注时取并集、去重。
+	proxy2 := map[string]any{
+		"name":      "🇰🇷 韩国01｜首尔直连 · 0.5x",
+		KeepTagsKey: []string{"2x", "0.5x"},
+	}
+	if got := NodeKeepTags(proxy2); !reflect.DeepEqual(got, []string{"2x", "0.5x"}) {
+		t.Fatalf("NodeKeepTags 应取并集: %v", got)
+	}
+}
+
+func TestMergeKeepTagsUnion(t *testing.T) {
+	dst := map[string]any{KeepTagsKey: []string{"0.5x"}}
+	src := map[string]any{KeepTagsKey: []string{"2x"}}
+	mergeKeepTags(dst, src)
+
+	want := []string{"0.5x", "2x"}
+	if got, _ := dst[KeepTagsKey].([]string); !reflect.DeepEqual(got, want) {
+		t.Fatalf("mergeKeepTags = %v, want %v", got, want)
+	}
+	// 不带标注的副本不应清掉已有标注。
+	mergeKeepTags(dst, map[string]any{})
+	if got, _ := dst[KeepTagsKey].([]string); !reflect.DeepEqual(got, want) {
+		t.Fatalf("空副本不应清掉标注: %v", got)
+	}
+}
+
+func TestSetNodeKeepTagsIgnoresEmpty(t *testing.T) {
+	proxy := map[string]any{}
+	SetNodeKeepTags(proxy, nil)
+	SetNodeKeepTags(proxy, []string{" ", ""})
+	if _, ok := proxy[KeepTagsKey]; ok {
+		t.Fatal("空白标注不应写入字段")
+	}
+}

@@ -1874,9 +1874,10 @@ func hasConfiguredISPAPIKey() bool {
 // updateProxyName 更新代理名称
 func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, speed int, latency time.Duration, skipSpeed bool, db *maxminddb.Reader, cfLoc string, cfIP string, jctx context.Context) {
 	originName, _ := res.Proxy["name"].(string)
-	// 机场原名里的标注（如倍率 2x / 0.5x）先在这里采集：后面一旦按国家重命名，
-	// 原始名字就被整体替换了，再没有机会拿到这些信息。
-	keepTags := proxyutils.ExtractKeepTags(originName)
+	// 机场原名里的标注（如倍率 2x / 0.5x）：优先取节点上已记录的字段，缺失时
+	// 回退到从当前名字提取。提取结果会写回节点，随 all.yaml 跨轮次保留，
+	// 避免被 use-last-result 的旧名字覆盖后永久丢失。
+	keepTags := proxyutils.NodeKeepTags(res.Proxy)
 	subTag, _ := res.Proxy["sub_tag"].(string)
 	// #tag 里的控制段（如 nospeed）只用于行为控制，不进入节点名；
 	// 正常路径上 proxy 层已经清理过，这里兜底处理历史文件里残留的旧值。

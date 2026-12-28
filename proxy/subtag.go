@@ -166,4 +166,5 @@ func mergeNodeMeta(dst, src map[string]any) {
 	}
 	mergeSkipSpeedFlag(dst, src)
 	inheritSubTag(dst, src)
+	mergeKeepTags(dst, src)
 }

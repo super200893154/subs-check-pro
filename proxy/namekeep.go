@@ -13,6 +13,16 @@ import (
 // 防止用户配置过宽的正则（例如 '.'）把节点名撑爆。
 const MaxKeepTags = 8
 
+// KeepTagsKey 是节点 map 上的内部字段，保存从机场原名提取到的标注。
+//
+// 仅在本程序的检测流水线与 all.yaml 之间流转：
+//   - 开启 use-last-result 后，all.yaml 里的节点副本会以更高优先级覆盖原订阅副本，
+//     而它的名字是上一轮重命名后的结果（不含机场原名标注）。只有把标注随节点
+//     一起保存，去重合并时才能把它带回最终结果。
+//   - 喂给 Sub-Store 的副本会由 save.stripInternalFields 删掉该字段，
+//     客户端配置里不会出现自定义键。
+const KeepTagsKey = "x-name-keep-tags"
+
 // keepTagPatterns 保存当前生效的“保留原始标注”正则集合。
 // 由 RefreshNameKeepRegex 在每轮检测开始时刷入，读取端无锁并发安全。
 var keepTagPatterns atomic.Pointer[[]*regexp.Regexp]
@@ -73,25 +83,100 @@ func ExtractKeepTags(name string) []string {
 		return nil
 	}
 
-	var out []string
-	seen := make(map[string]struct{}, 4)
+	var hits []string
 	for _, re := range *pats {
 		for _, hit := range re.FindAllString(name, MaxKeepTags) {
 			tag := strings.Trim(hit, keepTagDecor)
 			if tag == "" {
 				continue
 			}
-			if _, dup := seen[tag]; dup {
-				continue
-			}
-			seen[tag] = struct{}{}
-			out = append(out, tag)
-			if len(out) >= MaxKeepTags {
-				return out
-			}
+			hits = append(hits, tag)
 		}
 	}
+	return normalizeKeepTags(hits)
+}
+
+// normalizeKeepTags 去掉空白与重复项，最多保留 MaxKeepTags 条。
+func normalizeKeepTags(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+
+	out := make([]string, 0, len(tags))
+	seen := make(map[string]struct{}, len(tags))
+	for _, raw := range tags {
+		tag := strings.TrimSpace(raw)
+		if tag == "" {
+			continue
+		}
+		if _, dup := seen[tag]; dup {
+			continue
+		}
+		seen[tag] = struct{}{}
+		out = append(out, tag)
+		if len(out) >= MaxKeepTags {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
 	return out
+}
+
+// keepTagsFromValue 兼容 all.yaml 读回时的 []any 与内存中的 []string。
+func keepTagsFromValue(v any) []string {
+	switch t := v.(type) {
+	case []string:
+		return t
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, item := range t {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// NodeKeepTags 返回该节点应保留的原始标注：已记录字段与当前名字的提取结果取并集，
+// 并写回节点，保证跨轮次（use-last-result）稳定。
+func NodeKeepTags(proxy map[string]any) []string {
+	// 开关关闭时既不读取也不写回字段，保证行为与未启用该功能时一致；
+	// 解析阶段会同时清掉节点上可能残留的旧字段。
+	if proxy == nil || !NameKeepEnabled() {
+		return nil
+	}
+
+	name, _ := proxy["name"].(string)
+	merged := normalizeKeepTags(append(keepTagsFromValue(proxy[KeepTagsKey]), ExtractKeepTags(name)...))
+	if len(merged) > 0 {
+		proxy[KeepTagsKey] = merged
+	}
+	return merged
+}
+
+// SetNodeKeepTags 把提取到的标注合并进节点 map（空值不写）。
+func SetNodeKeepTags(proxy map[string]any, tags []string) {
+	if proxy == nil || len(tags) == 0 {
+		return
+	}
+	merged := normalizeKeepTags(append(keepTagsFromValue(proxy[KeepTagsKey]), tags...))
+	if len(merged) > 0 {
+		proxy[KeepTagsKey] = merged
+	}
+}
+
+// mergeKeepTags 去重合并同一物理节点的两份副本时取并集：
+// 任一副本带着机场原名标注，最终节点就保留该标注。
+func mergeKeepTags(dst, src map[string]any) {
+	if dst == nil || src == nil {
+		return
+	}
+	SetNodeKeepTags(dst, keepTagsFromValue(src[KeepTagsKey]))
 }
 
 // IsKeepTagSegment 报告节点名中的某一段是否就是某一提取正则的完整命中。
