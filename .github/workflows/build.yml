@@ -68,7 +68,8 @@ jobs:
             golang:1.27-bookworm sh -c '
               go build ./... &&
               go test ./proxy/ -run "^Test(SplitSubTag|SkipSpeedSubTagAndClean|SkipSpeedDisabledKeepsTagLiteral|MergeSkipSpeedFlag|IdentifyLocalSubTypeKeepsControlSegment|InheritSubTag|MergeNodeMeta|NameKeep|ExtractKeepTags|IsKeepTagSegment|StripKeepTags|SplitNameSegmentsKeepsBracketTag)$" -v &&
-              go test ./check/ -run "^Test(NameKeepTag|IPv6)" -v
+              go test ./check/ -run "^Test(NameKeepTag|IPv6)" -v &&
+              go test ./app/ -run "^TestPreserveCustomConfigKeys" -v
             '
 
       - uses: docker/setup-buildx-action@v3

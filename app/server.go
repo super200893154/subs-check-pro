@@ -483,7 +483,16 @@ func (app *App) updateConfig(c *gin.Context) {
 	doLatest := !reflect.DeepEqual(newConfig.SingboxLatest, config.GlobalConfig.SingboxLatest)
 	doOld := !reflect.DeepEqual(newConfig.SingboxExtra, config.GlobalConfig.SingboxExtra)
 
-	if err := os.WriteFile(app.configPath, []byte(req.Content), 0o644); err != nil {
+	// 防回滚：WebUI 表单保存基于页面加载时的旧 YAML 快照，只覆盖表单字段；
+	// 页面打开期间通过 API / 直接编辑文件写入的自定义字段（如 name-keep-regex）
+	// 会被整份回写静默抹掉。写入前把新内容缺失的白名单字段按磁盘现有值补回。
+	oldContent, _ := os.ReadFile(app.configPath)
+	contentToWrite, restored := preserveCustomConfigKeys(string(oldContent), req.Content)
+	if len(restored) > 0 {
+		slog.Warn("配置保存内容缺少自定义字段，已按磁盘现有值补回", "字段", strings.Join(restored, ","))
+	}
+
+	if err := os.WriteFile(app.configPath, []byte(contentToWrite), 0o644); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存配置文件失败" + err.Error()})
 		return
 	}
