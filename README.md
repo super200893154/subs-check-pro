@@ -52,6 +52,20 @@ High-performance proxy subscription checker.
 - [x] 📈 检测结果分析报告（`/analysis`），含地理位置与协议分布可视化
 - [ ] 🚧 本项目现接受 issue 反馈
 
+### 🧩 Fork 增强特性（本仓库）
+
+- 🔢 **保留机场原始节点名标注（倍率 2x / 0.5x）**：开启 `rename-node` 后节点名会被国家/ISP 重命名整体替换，机场自带的倍率标注原本会丢失。配置 `name-keep-regex` 后，程序会先从原名提取命中的文本（去重、去空白），作为标签追加到节点名末尾，客户端即可按名字分组分流：
+
+  ```yaml
+  # 从原名提取并保留的标注（正则列表），留空 = 关闭
+  name-keep-regex:
+    - '(?i)\d+(?:\.\d+)?x'
+  ```
+
+  原 `🇺🇸 美国01｜CN2电信 · 2x` → 输出 `🇺🇸US²_1|7.3MB/s|0%|GM|YT|HXY|[原生|机房]|2x`；执行 `go test ./proxy/ ./check/` 可回归该特性。
+
+- 🚫 **按订阅跳过测速**：订阅地址用 `#` 追加 `#nospeed` 控制段（配合 `speed-test-skip-tags`），该订阅下的节点只测延迟与媒体解锁、不下载测速，控制段本身不会写进节点名。
+
 ### 📖 教程（Wiki）
 
 - 🐳 [Docker 部署](https://github.com/sinspired/subs-check-pro/wiki/Deployment#docker-运行)

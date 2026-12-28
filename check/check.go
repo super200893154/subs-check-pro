@@ -326,6 +326,13 @@ func Check() ([]Result, []map[string]any, error) {
 			"说明", "命中标记的订阅只测延迟与媒体解锁，不下载测速")
 	}
 
+	// 刷新“保留原始标注”的正则（name-keep-regex，如机场原名里的 2x / 0.5x），
+	// 同样必须在拉取订阅前生效；未配置时保持原有行为。
+	proxyutils.RefreshNameKeepRegex()
+	if proxyutils.NameKeepEnabled() {
+		slog.Info("保留原始节点名标注", "正则", config.GlobalConfig.NameKeepRegex)
+	}
+
 	// 标记订阅获取阶段开始
 	Fetching.Store(true)
 	CurrentStepName.Store("解析远程列表")
@@ -1801,23 +1808,10 @@ func checkOnePlatform(job *ProxyJob, plat string, mediaClient *http.Client, db *
 
 }
 
-// splitTagSegments 按 '|' 分段，但保持闭合的 [...]（例如 [广播|机房]）不被拆开
+// splitTagSegments 按 '|' 分段，但保持闭合的 [...]（例如 [广播|机房]）不被拆开。
+// 实现放在 proxy 包，与 name-keep-regex 的标注剥离共用同一套分段规则。
 func splitTagSegments(s string) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '[':
-			if closeIdx := strings.IndexByte(s[i+1:], ']'); closeIdx >= 0 {
-				i += closeIdx + 1
-			}
-		case '|':
-			parts = append(parts, s[start:i])
-			start = i + 1
-		}
-	}
-	parts = append(parts, s[start:])
-	return parts
+	return proxyutils.SplitNameSegments(s)
 }
 
 // stripTrailingGeneratedTags 从节点名称末尾逐段剥离由本工具追加的标签（速度/媒体/ISP/sub_tag），
@@ -1834,7 +1828,8 @@ func stripTrailingGeneratedTags(name string, currentSubTag string, knownTags map
 			reSegMediaTag.MatchString(seg) ||
 			reSegIPRiskTag.MatchString(seg) ||
 			reSegISPTag.MatchString(seg) ||
-			reSegIPv6Tag.MatchString(seg)
+			reSegIPv6Tag.MatchString(seg) ||
+			proxyutils.IsKeepTagSegment(seg)
 		if !isGenerated && knownTags != nil {
 			_, isGenerated = knownTags[seg]
 		}
@@ -1879,6 +1874,9 @@ func hasConfiguredISPAPIKey() bool {
 // updateProxyName 更新代理名称
 func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, speed int, latency time.Duration, skipSpeed bool, db *maxminddb.Reader, cfLoc string, cfIP string, jctx context.Context) {
 	originName, _ := res.Proxy["name"].(string)
+	// 机场原名里的标注（如倍率 2x / 0.5x）先在这里采集：后面一旦按国家重命名，
+	// 原始名字就被整体替换了，再没有机会拿到这些信息。
+	keepTags := proxyutils.ExtractKeepTags(originName)
 	subTag, _ := res.Proxy["sub_tag"].(string)
 	// #tag 里的控制段（如 nospeed）只用于行为控制，不进入节点名；
 	// 正常路径上 proxy 层已经清理过，这里兜底处理历史文件里残留的旧值。
@@ -2131,6 +2129,14 @@ func (pc *ProxyChecker) updateProxyName(res *Result, httpClient *ProxyClient, sp
 	// 避免破坏依赖相邻布局的正则（如 速度|风险% 紧邻的组过滤规则）。
 	if res.IPv6OK {
 		tags = append(tags, "V6✓")
+	}
+
+	// 原始标注（倍率等）固定放在所有既有标签之后：不改动既有标签的相对顺序，
+	// 客户端也能用「名字末尾或某个 |段」的正则稳定命中。追加前先剥掉名字里
+	// 可能残留的旧标注，保证连续多轮检测（use-last-result）下只有一份。
+	if len(keepTags) > 0 {
+		name = proxyutils.StripKeepTags(name)
+		tags = append(tags, keepTags...)
 	}
 
 	// 将所有标记添加到名称中

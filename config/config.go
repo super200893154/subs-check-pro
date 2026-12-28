@@ -91,6 +91,20 @@ type Config struct {
 	// 也不受 min-speed 门槛限制；控制段本身不会写进节点名。
 	SpeedTestSkipTags []string `yaml:"speed-test-skip-tags"`
 
+	// NameKeepRegex 从机场原节点名中提取、并在重命名后保留为标签的正则列表。
+	//
+	// 开启 rename-node 后原节点名会被国家/ISP 重命名整体替换，机场自带的
+	// 倍率标注（如「🇺🇸 美国01｜CN2电信 · 2x」里的 2x）就丢失了，客户端
+	// 无法再按名字做高倍率线路的分组分流。配置本项后，程序会在重命名前
+	// 用这些正则从原名中提取命中的文本（去重、去空白），作为标签追加到
+	// 节点名末尾（所有既有标签之后）：
+	//
+	//	🇺🇸US²_1|7.3MB/s|0%|GM|YT|HXY|[原生|机房]|2x
+	//
+	// 推荐写法：'(?i)\d+(?:\.\d+)?x'（覆盖 2x / 0.5x / 1.5x 等）。
+	// nil/空 = 不启用，行为与未加此功能前完全一致。
+	NameKeepRegex []string `yaml:"name-keep-regex"`
+
 	DownloadTimeout      int     `yaml:"download-timeout"`
 	DownloadMB           int     `yaml:"download-mb"`
 	TotalSpeedLimit      int     `yaml:"total-speed-limit"`
