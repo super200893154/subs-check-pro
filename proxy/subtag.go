@@ -1,6 +1,7 @@
 package proxies
 
 import (
+	"net/url"
 	"strings"
 	"sync/atomic"
 
@@ -110,6 +111,22 @@ func CleanSubTag(tag string) string {
 		kept = append(kept, seg)
 	}
 	return strings.Join(kept, SubTagSep)
+}
+
+// DisplayTagFromURL 返回订阅 URL 的展示用来源标签：
+// 解析 URL fragment，并按当前 speed-test-skip-tags 剔除控制段。
+// 无 fragment（或全部为控制段）时返回空字符串；LastResult/History
+// 等本地续存源占位标签会原样返回，由调用方按场景排除。
+func DisplayTagFromURL(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return CleanSubTag(u.Fragment)
 }
 
 // IsSkipSpeed 判断节点是否被标记为“只测延迟、不测速”。

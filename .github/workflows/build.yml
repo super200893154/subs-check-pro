@@ -66,9 +66,10 @@ jobs:
             -e GOPROXY=https://goproxy.cn,direct \
             -e GOFLAGS=-buildvcs=false \
             golang:1.27-bookworm sh -c '
+              go mod tidy &&
               go build ./... &&
-              go test ./proxy/ -run "^Test(SplitSubTag|SkipSpeedSubTagAndClean|SkipSpeedDisabledKeepsTagLiteral|MergeSkipSpeedFlag|IdentifyLocalSubTypeKeepsControlSegment|InheritSubTag|MergeNodeMeta|NameKeep|ExtractKeepTags|IsKeepTagSegment|StripKeepTags|SplitNameSegmentsKeepsBracketTag)$" -v &&
-              go test ./check/ -run "^Test(NameKeepTag|IPv6)" -v &&
+              go test ./proxy/ -run "^Test(SplitSubTag|SkipSpeedSubTagAndClean|SkipSpeedDisabledKeepsTagLiteral|DisplayTagFromURL|MergeSkipSpeedFlag|IdentifyLocalSubTypeKeepsControlSegment|InheritSubTag|MergeNodeMeta|NameKeep|ExtractKeepTags|IsKeepTagSegment|StripKeepTags|SplitNameSegmentsKeepsBracketTag)$" -v &&
+              go test ./check/ -run "^Test(NameKeepTag|IPv6|AggregateSubAliveAttributionKeepsOriginsAcrossCarryover|FormatQuotedIntMapInlineEscapesTagKeys)" -v &&
               go test ./app/ -run "^TestPreserveCustomConfigKeys" -v
             '
 

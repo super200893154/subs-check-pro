@@ -204,3 +204,6 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/ini.v1 v1.68.0 // indirect
 )
+
+// 使用 fork 的 WebUI 修复：订阅标题解析、按原订阅归属的总有效展示、配置旧快照安全保存。
+replace github.com/sinspired/subs-check-pro-webui => github.com/super200893154/subs-check-pro-webui v1.9.2-fix.1

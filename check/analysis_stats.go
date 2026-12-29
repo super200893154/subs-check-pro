@@ -65,6 +65,77 @@ func newAnalysisStats() *AnalysisStats {
 	}
 }
 
+const untaggedAliveSource = "未标记来源"
+
+// subAliveAttribution 按“原订阅展示标签”统计最终存活节点：
+//   - AliveByTag：该标签的全部存活节点（本轮直接存活 + LastResult/History 续存）；
+//   - CarryByTag：其中来自本地续存源（sub_url 为本地 all.yaml / history.yaml）的节点；
+//   - OriginsByURL：每个本地续存源内部按真实来源标签的拆分，用于替代 LastResult 伪排名。
+//
+// 只统计最终存活节点，O(存活节点数)；不改检测/去重流程，也不在节点上新增持久字段。
+type subAliveAttribution struct {
+	AliveByTag   map[string]int
+	CarryByTag   map[string]int
+	OriginsByURL map[string]map[string]int
+}
+
+func newSubAliveAttribution() subAliveAttribution {
+	return subAliveAttribution{
+		AliveByTag:   make(map[string]int),
+		CarryByTag:   make(map[string]int),
+		OriginsByURL: make(map[string]map[string]int),
+	}
+}
+
+// isRealAliveSourceTag 判断来源标签是否是真实订阅展示名
+// （LastResult/History 只是本地续存源占位，空值视为未标记）。
+func isRealAliveSourceTag(tag string) bool {
+	switch strings.TrimSpace(tag) {
+	case "", "LastResult", "History":
+		return false
+	}
+	return true
+}
+
+// aggregateSubAliveAttribution 从最终存活结果聚合原订阅归属。
+// 节点上的 sub_tag 在解析/续存时已清理并沿用真实来源；sub_url 用于判断是否续存源。
+func aggregateSubAliveAttribution(results []Result) subAliveAttribution {
+	out := newSubAliveAttribution()
+
+	for _, result := range results {
+		if result.Proxy == nil {
+			continue
+		}
+		subURL, _ := result.Proxy["sub_url"].(string)
+		rawTag, _ := result.Proxy["sub_tag"].(string)
+		// 兼容上一轮可能带原始 fragment（如 秀云#nospeed）的旧 all.yaml
+		tag := strings.TrimSpace(proxyutils.CleanSubTag(strings.TrimSpace(rawTag)))
+		isLocal := proxyutils.IsLocalHistorySource(subURL)
+
+		if isLocal {
+			origins := out.OriginsByURL[subURL]
+			if origins == nil {
+				origins = make(map[string]int)
+				out.OriginsByURL[subURL] = origins
+			}
+			if isRealAliveSourceTag(tag) {
+				origins[tag]++
+			} else {
+				origins[untaggedAliveSource]++
+			}
+		}
+
+		if isRealAliveSourceTag(tag) {
+			out.AliveByTag[tag]++
+			if isLocal {
+				out.CarryByTag[tag]++
+			}
+		}
+	}
+
+	return out
+}
+
 // GenerateAnalysisReport 生成节点质量分析报告
 func (pc *ProxyChecker) GenerateAnalysisReport() {
 	// 统计可用节点数量
@@ -180,8 +251,9 @@ func (pc *ProxyChecker) GenerateAnalysisReport() {
 
 	// 并保存订阅成功率统计并打印成功率过低日志
 	checkSubsSuccessRate(subAnalysis, sortedURLs)
-	// 保存深度分析报告
-	saveDetailedAnalysis(globalAnalysis, subAnalysis, sortedURLs)
+	// 按原订阅标签归属总有效节点（含 LastResult/History 续存），并保存深度分析报告
+	attribution := aggregateSubAliveAttribution(pc.results)
+	saveDetailedAnalysis(globalAnalysis, subAnalysis, sortedURLs, attribution)
 
 	// 终端输出总结
 	logSummary(globalAnalysis)
@@ -207,7 +279,7 @@ func (pc *ProxyChecker) GenerateAnalysisReport() {
 }
 
 // saveDetailedAnalysis 输出包含总结和可视化数据的报告
-func saveDetailedAnalysis(global *AnalysisStats, subs map[string]*AnalysisStats, sortedURLs []string) {
+func saveDetailedAnalysis(global *AnalysisStats, subs map[string]*AnalysisStats, sortedURLs []string, attribution subAliveAttribution) {
 	var sb strings.Builder
 	sb.WriteString("# 检测结果分析报告\n")
 	sb.WriteString("# 生成时间: ")
@@ -327,60 +399,107 @@ func saveDetailedAnalysis(global *AnalysisStats, subs map[string]*AnalysisStats,
 	sb.WriteString("\n")
 
 	// 3. 订阅排行与明细
-	sb.WriteString("\nsubs_ranking:\n")
-
+	// 真实订阅（subs_ranking / subs_ranking_bad）与本地续存源（LastResult/History）
+	// 分开输出：续存不再是伪订阅与真实订阅一起排名，而是给出按原订阅来源的拆分。
+	var sbRank strings.Builder
+	sbRank.WriteString("\nsubs_ranking:\n")
 	var sbBad strings.Builder
 	sbBad.WriteString("\nsubs_ranking_bad:\n")
+	var sbCarry strings.Builder
+	sbCarry.WriteString("\nsubs_carryover:\n")
+
 	for _, u := range sortedURLs {
 		st := subs[u] // 可能是 nil
 		pStat := proxyutils.SubStats[u]
 		rate := float64(pStat.Success) / float64(max(1, pStat.Total))
 
+		// 本地续存源（all.yaml / history.yaml）单独成段
+		if proxyutils.IsLocalHistorySource(u) {
+			sbCarry.WriteString("  - url: ")
+			sbCarry.WriteString(u)
+			sbCarry.WriteString("\n")
+			sbCarry.WriteString("    stats: { rate: ")
+			sbCarry.WriteString(strconv.FormatFloat(rate*100, 'f', 4, 64))
+			sbCarry.WriteString("%, success: ")
+			sbCarry.WriteString(strconv.Itoa(pStat.Success))
+			sbCarry.WriteString(", total: ")
+			sbCarry.WriteString(strconv.Itoa(pStat.Total))
+			sbCarry.WriteString(" }\n")
+			// 续存源里的存活节点全部属于“续存”，本轮没有直接从该伪来源新增的语义
+			fmt.Fprintf(&sbCarry, "    effective: { alive: %d, fresh: 0, carry: %d }\n",
+				pStat.Success, pStat.Success)
+			sbCarry.WriteString("    origins: ")
+			sbCarry.WriteString(formatQuotedIntMapInline(attribution.OriginsByURL[u]))
+			sbCarry.WriteString("\n")
+			if pStat.ErrMsg != "" {
+				sbCarry.WriteString("    error: ")
+				sbCarry.WriteString(strconv.Quote(pStat.ErrMsg))
+				sbCarry.WriteString("\n")
+			}
+			continue
+		}
+
+		// 有效归属：按展示标签把续存节点归还给原订阅。
+		// 无标签订阅按直接存活数展示；其无标签续存节点只进入续存来源的“未标记来源”。
+		tag := proxyutils.DisplayTagFromURL(u)
+		alive := pStat.Success
+		carry := 0
+		if isRealAliveSourceTag(tag) {
+			alive = attribution.AliveByTag[tag]
+			carry = attribution.CarryByTag[tag]
+		}
+		if carry > alive {
+			carry = alive // 防御：carry 一定是 alive 的子集
+		}
+		fresh := alive - carry
+		effectiveLine := fmt.Sprintf("    effective: { alive: %d, fresh: %d, carry: %d }\n", alive, fresh, carry)
+
 		if st != nil {
-			sb.WriteString("  - url: ")
-			sb.WriteString(u)
-			sb.WriteString("\n")
-			sb.WriteString("    stats: { rate: ")
-			sb.WriteString(strconv.FormatFloat(rate*100, 'f', 4, 64))
-			sb.WriteString("%, success: ")
-			sb.WriteString(strconv.Itoa(pStat.Success))
-			sb.WriteString(", total: ")
-			sb.WriteString(strconv.Itoa(pStat.Total))
-			sb.WriteString(" }\n")
+			sbRank.WriteString("  - url: ")
+			sbRank.WriteString(u)
+			sbRank.WriteString("\n")
+			sbRank.WriteString("    stats: { rate: ")
+			sbRank.WriteString(strconv.FormatFloat(rate*100, 'f', 4, 64))
+			sbRank.WriteString("%, success: ")
+			sbRank.WriteString(strconv.Itoa(pStat.Success))
+			sbRank.WriteString(", total: ")
+			sbRank.WriteString(strconv.Itoa(pStat.Total))
+			sbRank.WriteString(" }\n")
+			sbRank.WriteString(effectiveLine)
 			// 输出平均速度
 			if speedON && st.SpeedCount > 0 {
 				avgSpeed := st.SpeedSum / st.SpeedCount
-				sb.WriteString("    avg_speed: ")
+				sbRank.WriteString("    avg_speed: ")
 				if avgSpeed < 100 {
-					sb.WriteString(strconv.Itoa(avgSpeed))
-					sb.WriteString(" KB/s\n")
+					sbRank.WriteString(strconv.Itoa(avgSpeed))
+					sbRank.WriteString(" KB/s\n")
 				} else {
-					sb.WriteString(strconv.FormatFloat(float64(avgSpeed)/1024, 'f', 1, 64))
-					sb.WriteString(" MB/s\n")
+					sbRank.WriteString(strconv.FormatFloat(float64(avgSpeed)/1024, 'f', 1, 64))
+					sbRank.WriteString(" MB/s\n")
 				}
 			}
 			// 输出流量
 			if pStat.Traffic > 0 {
-				sb.WriteString("    traffic: ")
-				sb.WriteString(utils.FormatTraffic(pStat.Traffic))
-				sb.WriteString("\n")
+				sbRank.WriteString("    traffic: ")
+				sbRank.WriteString(utils.FormatTraffic(pStat.Traffic))
+				sbRank.WriteString("\n")
 			}
 			// 输出该订阅文件的大小
 			if pStat.Size > 0 {
-				sb.WriteString("    file_size: ")
-				sb.WriteString(utils.FormatTraffic(uint64(pStat.Size)))
-				sb.WriteString("\n")
+				sbRank.WriteString("    file_size: ")
+				sbRank.WriteString(utils.FormatTraffic(uint64(pStat.Size)))
+				sbRank.WriteString("\n")
 			}
-			sb.WriteString("    protocols: { ")
-			sb.WriteString(formatMapToInline(st.Types))
-			sb.WriteString(" }\n")
-			sb.WriteString("    locations: { ")
-			sb.WriteString(formatMapToInline(st.Countries))
-			sb.WriteString(" }\n")
-			sb.WriteString("    top_locations: [")
-			sb.WriteString(getTopKeys(st.Countries, 3))
-			sb.WriteString("]\n")
-			writePlatformResultStats(&sb, st, "    ")
+			sbRank.WriteString("    protocols: { ")
+			sbRank.WriteString(formatMapToInline(st.Types))
+			sbRank.WriteString(" }\n")
+			sbRank.WriteString("    locations: { ")
+			sbRank.WriteString(formatMapToInline(st.Countries))
+			sbRank.WriteString(" }\n")
+			sbRank.WriteString("    top_locations: [")
+			sbRank.WriteString(getTopKeys(st.Countries, 3))
+			sbRank.WriteString("]\n")
+			writePlatformResultStats(&sbRank, st, "    ")
 		} else {
 			sbBad.WriteString("  - url: ")
 			sbBad.WriteString(u)
@@ -392,6 +511,7 @@ func saveDetailedAnalysis(global *AnalysisStats, subs map[string]*AnalysisStats,
 			sbBad.WriteString(", total: ")
 			sbBad.WriteString(strconv.Itoa(pStat.Total))
 			sbBad.WriteString(" }\n")
+			sbBad.WriteString(effectiveLine)
 			// 输出消耗的流量
 			if pStat.Traffic > 0 {
 				sbBad.WriteString("    traffic: ")
@@ -418,7 +538,7 @@ func saveDetailedAnalysis(global *AnalysisStats, subs map[string]*AnalysisStats,
 	// 前端按 URL 关联后展示在对应的远程订阅下方，这里不重复存一份。
 	sbRemote := buildRemoteSubsYAML(proxyutils.SnapshotRemoteStats())
 
-	_ = method.SaveToStats([]byte(sb.String()+sbBad.String()+sbRemote), "subs-analysis.yaml", "分析结果")
+	_ = method.SaveToStats([]byte(sb.String()+sbRank.String()+sbBad.String()+sbCarry.String()+sbRemote), "subs-analysis.yaml", "分析结果")
 }
 
 // buildRemoteSubsYAML 生成 remote_subs 段，结构示例：
@@ -726,6 +846,34 @@ func formatMapToInline(m map[string]int) string {
 	}
 
 	return strings.Join(parts, ", ")
+}
+
+// formatQuotedIntMapInline 将 map 输出为 YAML/JSON 兼容的内联映射：
+// `{ "秀云": 8, "HXY": 14 }`。键用双引号转义，避免标签中的 # : 等字符破坏 YAML。
+func formatQuotedIntMapInline(m map[string]int) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	type kv struct {
+		K string
+		V int
+	}
+	var res []kv
+	for k, v := range m {
+		res = append(res, kv{k, v})
+	}
+	slices.SortFunc(res, func(a, b kv) int {
+		if a.V != b.V {
+			return b.V - a.V // 数量降序
+		}
+		return strings.Compare(a.K, b.K) // 数量相同按名称稳定排序
+	})
+
+	var parts []string
+	for _, item := range res {
+		parts = append(parts, strconv.Quote(item.K)+": "+strconv.Itoa(item.V))
+	}
+	return "{ " + strings.Join(parts, ", ") + " }"
 }
 
 func getTopKeys(m map[string]int, limit int) string {

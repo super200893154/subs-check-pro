@@ -84,6 +84,29 @@ func TestSkipSpeedDisabledKeepsTagLiteral(t *testing.T) {
 	}
 }
 
+func TestDisplayTagFromURL(t *testing.T) {
+	restore := withSkipMarkers(t, "nospeed")
+	defer restore()
+
+	cases := []struct {
+		url  string
+		want string
+	}{
+		{"https://sub.litehengrui.top/s/token#HXY#nospeed", "HXY"},
+		{"https://sub-1-ry.top/token/v1.xxx#秀云", "秀云"},
+		{"https://example.com/sub?token=x#秀云#nospeed#备注", "秀云#备注"},
+		{"https://example.com/sub#%E7%A7%80%E4%BA%91#nospeed", "秀云"},
+		{"https://example.com/sub", ""},
+		{"https://example.com/sub#nospeed", ""},
+		{"http://127.0.0.1:8199/all.yaml#LastResult", "LastResult"},
+	}
+	for _, c := range cases {
+		if got := DisplayTagFromURL(c.url); got != c.want {
+			t.Fatalf("DisplayTagFromURL(%q) = %q, want %q", c.url, got, c.want)
+		}
+	}
+}
+
 func TestMergeSkipSpeedFlag(t *testing.T) {
 	marked := map[string]any{SkipSpeedKey: true}
 	plain := map[string]any{"name": "n"}
