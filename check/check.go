@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -88,11 +89,11 @@ type Result struct {
 	OpenaiRegion              string
 	OpenaiTraceIP             string // ChatGPT Cloudflare Trace 返回的代理出口 IP。
 	ClaudeTraceIP             string // Claude Cloudflare Trace 返回的代理出口 IP。
-	XRegion                   string // X 站点 Cloudflare Trace 地区，仅作为 CDN 地理信号。
 	Copilot                   bool
 	CopilotAPI                bool
 	CopilotRegion             string
 	X                         bool
+	XRegion                   string // X 自身的 Cloudflare Trace 地区，仅作为 Cloudflare 边缘地理信号。
 	Youtube                   string
 	YoutubePageRegion         string // YouTube 页面原始地区码，供最终交叉核验。
 	YoutubeCNMarked           bool   // YouTube 命中 CN 隐形标记，不能将其地区码当作真实出口位置。
@@ -227,6 +228,57 @@ func calcSpeedConcurrency(proxyCount int) int {
 	return c
 }
 
+const (
+	largeNodeThreshold    = 100_000
+	largeShuffleChunkSize = 32_768
+)
+
+// shuffleProxyNodes 对超大节点集采用全局随机打散 + 小块智能乱序。
+// 原 SmartShuffleByServer 会为整个列表建立 serverMeta 和 lastPos 大 map，
+// 并在每个相邻冲突处向前扫描 ScanLimit 个候选；百万节点时这会造成很高的
+// 临时内存和数千万至上亿次相似度比较。分块可将额外内存限制在一个小块内，
+// 同时保留每块内的相似节点避让能力。
+func shuffleProxyNodes(items []map[string]any, cfg proxyutils.ShuffleConfig) proxyutils.ShuffleConfig {
+	if len(items) <= largeNodeThreshold {
+		proxyutils.SmartShuffleByServer(items, cfg)
+		return cfg
+	}
+
+	// 先对全量数据做一次全局乱序，避免分块边界保留原订阅顺序。
+	rand.Shuffle(len(items), func(i, j int) {
+		items[i], items[j] = items[j], items[i]
+	})
+
+	// 超大列表不再追求按总节点数线性增长的间距（百万节点下通常不可实现），
+	// 而是在每个块内使用有界搜索，避免扫描开销随总节点数失控。
+	cfg.Passes = 1
+	cfg.ScanLimit = 32
+	cfg.MinSpacing = 32
+	slog.Debug("大规模节点采用分块乱序", "节点", len(items), "分块大小", largeShuffleChunkSize, "最小间距", cfg.MinSpacing, "搜索范围", cfg.ScanLimit)
+	for start := 0; start < len(items); start += largeShuffleChunkSize {
+		end := min(start+largeShuffleChunkSize, len(items))
+		proxyutils.SmartShuffleByServer(items[start:end], cfg)
+	}
+	return cfg
+}
+
+func logLargeNodeMemory(stage string, nodeCount int) {
+	if nodeCount < largeNodeThreshold {
+		return
+	}
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	slog.Debug("大规模节点内存",
+		"阶段", stage,
+		"节点数", nodeCount,
+		"Go堆分配MB", stats.HeapAlloc>>20,
+		"Go堆占用MB", stats.HeapInuse>>20,
+		"Go运行时SysMB", stats.Sys>>20,
+		"堆对象数", stats.HeapObjects,
+		"GC次数", stats.NumGC,
+	)
+}
+
 // NewProxyChecker 创建新的检测器实例
 func NewProxyChecker(proxyCount int) *ProxyChecker {
 	threadCount := min(proxyCount, config.GlobalConfig.Concurrent)
@@ -294,7 +346,7 @@ func NewProxyChecker(proxyCount int) *ProxyChecker {
 		knownSubTags: proxyutils.SnapshotSubTags(),
 		apiAudit:     newAPISourceAudit(),
 
-		historyChan: make(chan map[string]any, proxyCount), // 缓冲设为最大值防止阻塞
+		historyChan: make(chan map[string]any, min(proxyCount, 4096)), // 独立收集协程会持续消费，无需按总节点数预分配缓冲
 		HistoryPool: make([]map[string]any, 0),
 	}
 }
@@ -352,6 +404,7 @@ func Check() ([]Result, []map[string]any, error) {
 	proxyutils.ClearCache()
 
 	debug.FreeOSMemory()
+	logLargeNodeMemory("订阅去重后", len(proxies))
 
 	Available.Store(0)
 	Progress.Store(0)
@@ -365,15 +418,22 @@ func Check() ([]Result, []map[string]any, error) {
 		slog.Info("已加载历次检测可用节点", "数量", historyResultLength)
 	}
 
-	// 对带有 proxyip=<域名> 的节点保留原节点并按解析出的 IP 裂变新节点
-	CurrentStepName.Store("ProxyIP 裂变解析")
-	var fissionCount int
+	// 提前初始化 Mihomo DNS，确保 ProxyIP / Server / 级联裂变共享用户配置的 Resolver。
+	SetupMihomoDNS()
+
+	// 对带有 proxyip=<域名> 的节点保留原节点并按解析出的 IP 裂变新节点。
+	expandStarted := time.Now()
 	proxies = expandSplitNodes(proxies)
-	if fissionCount > 0 {
-		slog.Info("ProxyIP 裂变新增节点", "新增", fissionCount, "总数量", len(proxies))
+	if len(proxies) >= largeNodeThreshold {
+		slog.Info("节点裂变处理完成", "数量", len(proxies), "耗时", time.Since(expandStarted).Round(time.Millisecond))
+		// expandSplitNodes 已返回，DNS 结果 map 和裂变去重索引不再被引用。
+		// 在乱序阶段开始前回收，避免 DNS 裂变临时数据占用后续阶段的内存预算。
+		debug.FreeOSMemory()
 	}
+	logLargeNodeMemory("域名裂变后", len(proxies))
 
 	CurrentStepName.Store("节点乱序")
+	shuffleStarted := time.Now()
 
 	// 假设有 15 个相似的 IP/域名
 	calcMinSpacing := max(config.GlobalConfig.Concurrent*5, len(proxies)/15)
@@ -394,15 +454,17 @@ func Check() ([]Result, []map[string]any, error) {
 
 	if len(proxies) > headSize && headSize > 0 {
 		tail := proxies[headSize:]
-		proxyutils.SmartShuffleByServer(tail, cfg)
+		cfg = shuffleProxyNodes(tail, cfg)
 		// 动态输出到终端日志
 		slog.Info(fmt.Sprintf("节点乱序, 相同 CIDR %s 或 %s 最小间距: %d", cidr, domainLevel, cfg.MinSpacing))
 		slog.Info("上次成功节点未乱序", "count", headSize)
 	} else {
-		proxyutils.SmartShuffleByServer(proxies, cfg)
+		cfg = shuffleProxyNodes(proxies, cfg)
 		// 动态输出到终端日志
 		slog.Info(fmt.Sprintf("节点乱序, 相同 CIDR %s 或 %s 最小间距: %d", cidr, domainLevel, cfg.MinSpacing))
 	}
+	slog.Info("节点乱序完成", "数量", len(proxies), "耗时", time.Since(shuffleStarted).Round(time.Millisecond))
+	logLargeNodeMemory("节点乱序后", len(proxies))
 
 	CurrentStepName.Store("获取订阅完成")
 	if len(proxies) == 0 {
@@ -541,8 +603,7 @@ func (pc *ProxyChecker) run(proxies []map[string]any) ([]Result, []map[string]an
 
 	args = append(args, "ipv6", enableIPv6)
 
-	// 设置 mihomo 变量及注入全局自定义 DNS
-	SetupMihomoDNS()
+	// Mihomo DNS 已在裂变前初始化；这里仅向检测引擎传递自定义 DNS 开关。
 
 	hasCustomDNS := len(config.GlobalConfig.NameServer) > 0 || len(config.GlobalConfig.ProxyServerNameserver) > 0 || len(config.GlobalConfig.ProxyServerNameserverPolicy) > 0
 
@@ -1229,7 +1290,7 @@ func mediaCheck(job *ProxyJob, db *maxminddb.Reader, ctx context.Context) {
 }
 
 // finalizeMediaRegionEvidence 在所有用户启用的平台检测结束后，统一做一次地区交叉核验。
-// Google（YouTube/Gemini/政策页）只算一个来源组；Cloudflare（GPT/Claude/X Trace）只修正 CDN 后缀，
+// Google（YouTube/Gemini/政策页）只算一个来源组；Cloudflare（GPT/Claude Trace）只修正 CDN 后缀，
 // 不参与真实出口国家投票。至少两个独立服务组一致时，才修正 IP 地理库的首段国家码。
 func finalizeMediaRegionEvidence(job *ProxyJob, httpClient *http.Client, ctx context.Context) {
 	if job == nil {
@@ -1268,7 +1329,8 @@ func finalizeMediaRegionEvidence(job *ProxyJob, httpClient *http.Client, ctx con
 		}
 	}
 
-	// GPT/Claude 已有任一一致的 Trace 地区时，不再请求 X；只有缺失或冲突时才尝试 x.com 的 Trace。
+	// 已有明确的 Cloudflare 地区结论时避免重复请求；缺失或来源冲突时，才用 X Trace 补充。
+	// X 首页可用性已由 CheckX 独立确认；Trace 只提供地区信号，不参与解锁判断。
 	if job.Result.X && cloudflareRegion(job.Result) == "" {
 		if region, err := platform.CheckXCloudflareRegion(httpClient); err == nil && isValidRegionCode(region) {
 			job.Result.XRegion = strings.ToUpper(region)
@@ -1291,7 +1353,7 @@ func isValidRegionCode(region string) bool {
 	return len(region) == 2 && region[0] >= 'A' && region[0] <= 'Z' && region[1] >= 'A' && region[1] <= 'Z'
 }
 
-// cloudflareRegion 将 GPT、Claude、X 的 Cloudflare Trace 合并成一个来源组，不重复投票。
+// cloudflareRegion 将 GPT、Claude、X 与独立 Cloudflare Trace 合并成一个来源组，不重复计为独立网络来源。
 func cloudflareRegion(result Result) string {
 	counts := make(map[string]int, 4)
 	total := 0
@@ -1624,7 +1686,7 @@ func checkOnePlatform(job *ProxyJob, plat string, mediaClient *http.Client, db *
 		var ok bool
 		err := mediaRetry(ctx, func() error {
 			var e error
-			ok, e = platform.CheckX(mediaClient)
+			ok, e = platform.CheckXWithContext(ctx, mediaClient)
 			return e
 		})
 		job.Result.X = err == nil && ok
